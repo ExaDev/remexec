@@ -1,0 +1,9 @@
+[package]
+name = "remexec"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ExaDev/remexec"
+description = "Kernel-Implicit Depth-1 execve Interceptor & Dispatcher for Fabric"
+
+[dependencies]
