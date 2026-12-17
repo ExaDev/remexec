@@ -1,0 +1,22 @@
+[package]
+name = "fabric-stub-exec"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/ExaDev/remexec"
+description = "No-std static /run/fabric/stub-exec handoff binary and CBOR wire protocol"
+
+[features]
+default = ["std"]
+std = []
+
+[dependencies]
+minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[[bin]]
+name = "fabric-stub-exec"
+path = "src/main.rs"
+required-features = ["std"]
