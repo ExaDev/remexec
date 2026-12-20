@@ -4,17 +4,23 @@ version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/ExaDev/remexec"
-description = "No-std static /run/fabric/stub-exec handoff binary and CBOR wire protocol"
+description = "Static /run/fabric/stub-exec handoff binary and no-std CBOR wire protocol"
 
 [features]
 default = ["std"]
-std = []
+std = ["dep:blake3", "dep:rustix"]
 
 [dependencies]
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
+blake3 = { version = "1.5", optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", optional = true, features = ["fs", "net", "process", "stdio", "termios"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+# The library crate carries `#![forbid(unsafe_code)]`; only the binary's `rawfd` module opts in
+# (one audited `BorrowedFd::borrow_raw` for the kernel-supplied `AT_EXECFD`).
+unsafe_code = "deny"
 
 [[bin]]
 name = "fabric-stub-exec"

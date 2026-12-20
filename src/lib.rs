@@ -8,9 +8,13 @@
 //! - 2-level `(arch, cpu_isa_profile)` `memoize = hermetic` caching with clean-exit `COSE_Sign1` receipts
 //! - Depth-1 dispatching over `fabric_traits::RemoteRunner`
 
+pub mod agent;
+pub mod binfmt;
 pub mod bprm;
 pub mod memoize;
 pub mod pipefs;
+#[cfg(target_os = "linux")]
+pub mod procfs;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -21,19 +25,23 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, RemoteRunner};
 
+pub use agent::{StubAgent, StubAgentConfig};
+pub use binfmt::{BinfmtError, BinfmtMiscRegistration};
 pub use bprm::{
-    BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, ELF_MAGIC, InterceptDecision,
+    BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, ELF_MAGIC,
 };
 pub use fabric_stub_exec::{
-    PeerCred, StdFdStat, StubHandoffReply, StubHandoffRequest, decode_handoff_request, encode_handoff,
+    decode_handoff_request, encode_handoff, PeerCred, StdFdStat, StubHandoffReply,
+    StubHandoffRequest,
 };
 pub use memoize::{CachedExecution, HermeticMemoizeCache, HermeticReceiptPayload};
 pub use pipefs::{
-    PipeEndpointInspection, PipeRejectReason, PipefsCutThroughDecision, evaluate_pipefs_cutthrough,
+    evaluate_pipefs_cutthrough, PipeEndpointInspection, PipeRejectReason, PipefsCutThroughDecision,
 };
 
-/// Crate revision aligned with Milestone M3 (`Spike S2` complete).
-pub const CONTRACT_REVISION: &str = "m3-remexec-s2";
+/// Crate revision aligned with Milestone M12 (B6 live stub-exec, handoff agent, `BINFMT_MISC`
+/// registration and `/proc` pipe inspection).
+pub const CONTRACT_REVISION: &str = "m12-remexec-b6";
 
 /// Result of dispatching a depth-1 intercepted process through `remexec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +93,10 @@ impl<R: RemoteRunner> RemexecDispatcher<R> {
                 set_in_stub,
                 ..
             } => {
-                if !execfd_cloexec || !set_in_stub || !handoff.fd_cloexec_verified || handoff.execfd < 0
+                if !execfd_cloexec
+                    || !set_in_stub
+                    || !handoff.fd_cloexec_verified
+                    || handoff.execfd < 0
                 {
                     return Err(FabricError::Denied(
                         "stub-exec handoff missing FD_CLOEXEC or invalid execfd".into(),
@@ -133,6 +144,11 @@ impl<R: RemoteRunner> RemexecDispatcher<R> {
         };
         let handle = self.runner.spawn(session_id, spec).await?;
         Ok(DispatchOutcome::DispatchedRemote { handle })
+    }
+
+    /// Wait for a remotely dispatched process and return its exit code.
+    pub async fn wait(&self, exec_id: [u8; 16]) -> FabricResult<i32> {
+        self.runner.wait(exec_id).await
     }
 
     /// Upgrade an active pipeline (`Host B -> Host C`) only if all `bpf_iter` `i_pipe` / `f_ref == 1`
@@ -219,7 +235,11 @@ impl LocalSimulatedRemoteRunner {
 
 #[async_trait]
 impl RemoteRunner for LocalSimulatedRemoteRunner {
-    async fn spawn(&self, _session_id: [u8; 16], spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
+    async fn spawn(
+        &self,
+        _session_id: [u8; 16],
+        spec: ExecSpec,
+    ) -> FabricResult<ExecProcessHandle> {
         let seq = {
             let mut n = self
                 .next_id

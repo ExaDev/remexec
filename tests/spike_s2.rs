@@ -5,10 +5,10 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_stub_exec::decode_handoff_request;
 use remexec::{
-    BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, DispatchOutcome,
-    HermeticMemoizeCache, InterceptDecision, LocalSimulatedRemoteRunner, PeerCred,
-    PipeEndpointInspection, PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher,
-    StdFdStat, StubHandoffRequest, encode_handoff, evaluate_pipefs_cutthrough,
+    encode_handoff, evaluate_pipefs_cutthrough, BinfmtMiscSpec, BprmExecContext, BprmInterceptor,
+    BypassReason, DispatchOutcome, HermeticMemoizeCache, InterceptDecision,
+    LocalSimulatedRemoteRunner, PeerCred, PipeEndpointInspection, PipeRejectReason,
+    PipefsCutThroughDecision, RemexecDispatcher, StdFdStat, StubHandoffRequest,
 };
 
 fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
@@ -45,6 +45,7 @@ fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
         traceparent: traceparent.map(ToOwned::to_owned),
         tracestate: Some("fabric=1".into()),
         baggage: vec![("tenant".into(), "alpha".into())],
+        binary_blake3: vec![0x5a; 32],
     }
 }
 
@@ -91,24 +92,150 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
 
     // 4. Exhaustive Seam 8 safety matrix:
     let bypass_cases: Vec<(BprmExecContext, BypassReason, bool)> = vec![
-        (BprmExecContext { in_stub: true, ..Default::default() }, BypassReason::AlreadyInStub, false),
-        (BprmExecContext { skip_next_exec: true, ..Default::default() }, BypassReason::SkipNextExec, false),
-        (BprmExecContext { magic_header: *b"#!/b", ..Default::default() }, BypassReason::NonElfMagic, false),
-        (BprmExecContext { load_elf_failed: true, ..Default::default() }, BypassReason::LoadElfFailed, false),
-        (BprmExecContext { would_dump_unreadable: true, ..Default::default() }, BypassReason::EnforceNondump, true),
-        (BprmExecContext { ptraced: true, ..Default::default() }, BypassReason::Ptraced, false),
-        (BprmExecContext { multi_threaded: true, ..Default::default() }, BypassReason::MultiThreaded, false),
-        (BprmExecContext { files_count: 2, ..Default::default() }, BypassReason::SharedFilesTable, false),
-        (BprmExecContext { fs_users: 2, ..Default::default() }, BypassReason::SharedFsStruct, false),
-        (BprmExecContext { is_suid_or_sgid: true, ..Default::default() }, BypassReason::SuidOrSgid, true),
-        (BprmExecContext { has_file_caps: true, ..Default::default() }, BypassReason::FileCapabilities, true),
-        (BprmExecContext { no_new_privs: true, ..Default::default() }, BypassReason::NoNewPrivs, false),
-        (BprmExecContext { secbit_noroot: true, ..Default::default() }, BypassReason::SecbitNoroot, true),
-        (BprmExecContext { has_seccomp: true, ..Default::default() }, BypassReason::SeccompActive, false),
-        (BprmExecContext { non_root_nsproxy_or_chroot: true, ..Default::default() }, BypassReason::NamespaceOrChrootMismatch, false),
-        (BprmExecContext { rlimit_nofile_exhausted: true, ..Default::default() }, BypassReason::RlimitNofileExhausted, false),
-        (BprmExecContext { std_fd_o_append: true, ..Default::default() }, BypassReason::StdFdOAppend, false),
-        (BprmExecContext { pr_set_mm_map_exe_fd: true, ..Default::default() }, BypassReason::PrSetMmMapExeFd, false),
+        (
+            BprmExecContext {
+                in_stub: true,
+                ..Default::default()
+            },
+            BypassReason::AlreadyInStub,
+            false,
+        ),
+        (
+            BprmExecContext {
+                skip_next_exec: true,
+                ..Default::default()
+            },
+            BypassReason::SkipNextExec,
+            false,
+        ),
+        (
+            BprmExecContext {
+                magic_header: *b"#!/b",
+                ..Default::default()
+            },
+            BypassReason::NonElfMagic,
+            false,
+        ),
+        (
+            BprmExecContext {
+                load_elf_failed: true,
+                ..Default::default()
+            },
+            BypassReason::LoadElfFailed,
+            false,
+        ),
+        (
+            BprmExecContext {
+                would_dump_unreadable: true,
+                ..Default::default()
+            },
+            BypassReason::EnforceNondump,
+            true,
+        ),
+        (
+            BprmExecContext {
+                ptraced: true,
+                ..Default::default()
+            },
+            BypassReason::Ptraced,
+            false,
+        ),
+        (
+            BprmExecContext {
+                multi_threaded: true,
+                ..Default::default()
+            },
+            BypassReason::MultiThreaded,
+            false,
+        ),
+        (
+            BprmExecContext {
+                files_count: 2,
+                ..Default::default()
+            },
+            BypassReason::SharedFilesTable,
+            false,
+        ),
+        (
+            BprmExecContext {
+                fs_users: 2,
+                ..Default::default()
+            },
+            BypassReason::SharedFsStruct,
+            false,
+        ),
+        (
+            BprmExecContext {
+                is_suid_or_sgid: true,
+                ..Default::default()
+            },
+            BypassReason::SuidOrSgid,
+            true,
+        ),
+        (
+            BprmExecContext {
+                has_file_caps: true,
+                ..Default::default()
+            },
+            BypassReason::FileCapabilities,
+            true,
+        ),
+        (
+            BprmExecContext {
+                no_new_privs: true,
+                ..Default::default()
+            },
+            BypassReason::NoNewPrivs,
+            false,
+        ),
+        (
+            BprmExecContext {
+                secbit_noroot: true,
+                ..Default::default()
+            },
+            BypassReason::SecbitNoroot,
+            true,
+        ),
+        (
+            BprmExecContext {
+                has_seccomp: true,
+                ..Default::default()
+            },
+            BypassReason::SeccompActive,
+            false,
+        ),
+        (
+            BprmExecContext {
+                non_root_nsproxy_or_chroot: true,
+                ..Default::default()
+            },
+            BypassReason::NamespaceOrChrootMismatch,
+            false,
+        ),
+        (
+            BprmExecContext {
+                rlimit_nofile_exhausted: true,
+                ..Default::default()
+            },
+            BypassReason::RlimitNofileExhausted,
+            false,
+        ),
+        (
+            BprmExecContext {
+                std_fd_o_append: true,
+                ..Default::default()
+            },
+            BypassReason::StdFdOAppend,
+            false,
+        ),
+        (
+            BprmExecContext {
+                pr_set_mm_map_exe_fd: true,
+                ..Default::default()
+            },
+            BypassReason::PrSetMmMapExeFd,
+            false,
+        ),
     ];
 
     for (ctx, expected_reason, expected_nondump) in bypass_cases {
@@ -132,7 +259,9 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
     assert!(bad.validate().is_err());
 
     // 6. #![no_std] stub-exec CBOR roundtrip enforces SO_PEERCRED & FD_CLOEXEC.
-    let req = base_handoff(Some("00-11111111111111111111111111111111-2222222222222222-01"));
+    let req = base_handoff(Some(
+        "00-11111111111111111111111111111111-2222222222222222-01",
+    ));
     let wire = encode_handoff(&req).unwrap();
     assert_eq!(decode_handoff_request(&wire).unwrap(), req);
 
@@ -211,23 +340,41 @@ fn spike_s2_pipefs_cutthrough_and_2level_hermetic_memoize() {
     );
 
     // Non-zero exit (SIGKILL/137 or failure) NEVER emits COSE_Sign1 receipt or cache entry!
-    assert!(
-        cache
-            .record_clean_exit("x86_64", "x86_64-v4-avx512", key, Digest32([9; 32]), 137, &sk, kid)
-            .unwrap()
-            .is_none()
-    );
-    assert!(cache.lookup("x86_64", "x86_64-v4-avx512", key, &vk).is_none());
+    assert!(cache
+        .record_clean_exit(
+            "x86_64",
+            "x86_64-v4-avx512",
+            key,
+            Digest32([9; 32]),
+            137,
+            &sk,
+            kid
+        )
+        .unwrap()
+        .is_none());
+    assert!(cache
+        .lookup("x86_64", "x86_64-v4-avx512", key, &vk)
+        .is_none());
 
     // Exit 0 caches cleanly under exact `(arch, cpu_isa_profile)`, unreachable from scalar profile!
-    assert!(
-        cache
-            .record_clean_exit("x86_64", "x86_64-v4-avx512", key, Digest32([9; 32]), 0, &sk, kid)
-            .unwrap()
-            .is_some()
-    );
-    assert!(cache.lookup("x86_64", "x86_64-v4-avx512", key, &vk).is_some());
-    assert!(cache.lookup("x86_64", "x86_64-v2-scalar", key, &vk).is_none());
+    assert!(cache
+        .record_clean_exit(
+            "x86_64",
+            "x86_64-v4-avx512",
+            key,
+            Digest32([9; 32]),
+            0,
+            &sk,
+            kid
+        )
+        .unwrap()
+        .is_some());
+    assert!(cache
+        .lookup("x86_64", "x86_64-v4-avx512", key, &vk)
+        .is_some());
+    assert!(cache
+        .lookup("x86_64", "x86_64-v2-scalar", key, &vk)
+        .is_none());
 }
 
 #[tokio::test]
@@ -239,7 +386,9 @@ async fn remexec_dispatcher_end_to_end_remote_and_hermetic_hit() {
     let kid = HostId(vk.to_bytes());
 
     let ctx = BprmExecContext::default();
-    let req = base_handoff(Some("00-abcdef0123456789abcdef0123456789-0123456789abcdef-01"));
+    let req = base_handoff(Some(
+        "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01",
+    ));
     let bin = Digest32([0xAA; 32]);
     let tree = Digest32([0xBB; 32]);
 
@@ -274,14 +423,16 @@ async fn remexec_dispatcher_end_to_end_remote_and_hermetic_hit() {
         cost_rtt_b_a_c_us: 800,
     };
     assert_eq!(
-        disp.try_upgrade_pipefs(handle.exec_id, 4242, &pipe_ok).await.unwrap(),
+        disp.try_upgrade_pipefs(handle.exec_id, 4242, &pipe_ok)
+            .await
+            .unwrap(),
         PipefsCutThroughDecision::UpgradeDirectBToC
     );
 
     // Record clean completion -> second identical hermetic call hits Level 2 cache in O(1)!
     let out_root = Digest32([0xCC; 32]);
-    assert!(
-        disp.record_completion(
+    assert!(disp
+        .record_completion(
             "x86_64",
             "x86_64-v3",
             bin,
@@ -293,8 +444,7 @@ async fn remexec_dispatcher_end_to_end_remote_and_hermetic_hit() {
             &sk,
             kid
         )
-        .unwrap()
-    );
+        .unwrap());
     let out2 = disp
         .dispatch_handoff(
             [2u8; 16],

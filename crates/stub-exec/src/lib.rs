@@ -71,6 +71,10 @@ pub struct StubHandoffRequest {
     pub tracestate: Option<String>,
     #[n(15)]
     pub baggage: Vec<(String, String)>,
+    /// BLAKE3 of the binary behind `execfd`, the key of the hermetic memoize cache.
+    #[n(16)]
+    #[cbor(with = "minicbor::bytes")]
+    pub binary_blake3: Vec<u8>,
 }
 
 /// Reply returned to `/run/fabric/stub-exec` indicating remote vs local fallback.
@@ -86,7 +90,9 @@ pub struct StubHandoffReply {
 }
 
 /// Encode any `minicbor::Encode` handoff frame in `#![no_std]`.
-pub fn encode_handoff<T: Encode<()>>(val: &T) -> Result<Vec<u8>, minicbor::encode::Error<core::convert::Infallible>> {
+pub fn encode_handoff<T: Encode<()>>(
+    val: &T,
+) -> Result<Vec<u8>, minicbor::encode::Error<core::convert::Infallible>> {
     minicbor::to_vec(val)
 }
 
@@ -103,4 +109,31 @@ pub fn decode_handoff_request(bytes: &[u8]) -> Result<StubHandoffRequest, &'stat
 /// Decode a `StubHandoffReply`.
 pub fn decode_handoff_reply(bytes: &[u8]) -> Result<StubHandoffReply, &'static str> {
     minicbor::decode(bytes).map_err(|_| "malformed StubHandoffReply CBOR")
+}
+
+/// Largest accepted frame payload; bounds what a peer can make the receiver allocate.
+pub const MAX_FRAME_LEN: usize = 1 << 20;
+
+/// Length of the big-endian `u32` header preceding every frame payload.
+pub const FRAME_HEADER_LEN: usize = 4;
+
+/// Prefix `payload` with its big-endian `u32` length.
+pub fn frame(payload: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if payload.len() > MAX_FRAME_LEN {
+        return Err("frame payload exceeds MAX_FRAME_LEN");
+    }
+    let len = u32::try_from(payload.len()).map_err(|_| "frame payload exceeds u32")?;
+    let mut out = Vec::with_capacity(FRAME_HEADER_LEN + payload.len());
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
+}
+
+/// Payload length announced by a frame header, rejected above [`MAX_FRAME_LEN`].
+pub fn frame_payload_len(header: [u8; FRAME_HEADER_LEN]) -> Result<usize, &'static str> {
+    let len = u32::from_be_bytes(header) as usize;
+    if len > MAX_FRAME_LEN {
+        return Err("frame header announces more than MAX_FRAME_LEN");
+    }
+    Ok(len)
 }

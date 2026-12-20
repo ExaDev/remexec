@@ -1,23 +1,21 @@
-#![forbid(unsafe_code)]
-//! Minimal `/run/fabric/stub-exec` executable entrypoint guarding against recursive loops.
+#![deny(unsafe_code)]
+//! `/run/fabric/stub-exec`: the static handoff binary that `bprm` or `BINFMT_MISC` redirects an
+//! intercepted ELF `execve` to. Linux guests only; macOS hosts run the agent side, never the stub.
 
-use fabric_stub_exec::{StubHandoffReply, encode_handoff};
-use std::io::Write;
 use std::process::ExitCode;
 
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+mod rawfd;
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
-    let in_stub = std::env::var("FABRIC_IN_STUB").ok().as_deref() == Some("1");
-    let reply = StubHandoffReply {
-        accepted_remote: !in_stub,
-        exit_code: 0,
-        reason: if in_stub {
-            Some("FABRIC_IN_STUB=1 recursive guard active".into())
-        } else {
-            None
-        },
-    };
-    if let Ok(encoded) = encode_handoff(&reply) {
-        let _ = std::io::stdout().write_all(&encoded);
-    }
-    ExitCode::SUCCESS
+    linux::run()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    eprintln!("fabric-stub-exec runs inside Linux guests only");
+    ExitCode::from(126)
 }
