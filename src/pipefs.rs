@@ -50,12 +50,10 @@ pub enum PipefsCutThroughDecision {
 /// Evaluate all `bpf_iter` `i_pipe` + `f_ref == 1` + `kcmp` + ns + path-cost invariants.
 pub fn evaluate_pipefs_cutthrough(insp: &PipeEndpointInspection) -> PipefsCutThroughDecision {
     if insp.i_pipe_readers != 1 || insp.i_pipe_writers != 1 {
-        return PipefsCutThroughDecision::KeepHostARelay(
-            PipeRejectReason::MultiReaderOrWriter {
-                readers: insp.i_pipe_readers,
-                writers: insp.i_pipe_writers,
-            },
-        );
+        return PipefsCutThroughDecision::KeepHostARelay(PipeRejectReason::MultiReaderOrWriter {
+            readers: insp.i_pipe_readers,
+            writers: insp.i_pipe_writers,
+        });
     }
     if insp.file_ref_count != 1 {
         return PipefsCutThroughDecision::KeepHostARelay(PipeRejectReason::SharedFileRefCount {
