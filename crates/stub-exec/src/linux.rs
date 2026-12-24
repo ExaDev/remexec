@@ -17,6 +17,7 @@ use rustix::fs::{fstat, major, minor, Mode};
 use rustix::process::{getgid, getgroups, getpid, getrlimit, getuid, umask, Resource};
 use rustix::stdio::{stderr, stdin, stdout};
 use rustix::termios::{isatty, tcgetpgrp, tcgetwinsize};
+use rustix::thread::capabilities_secure_bits;
 
 use crate::rawfd;
 
@@ -300,6 +301,9 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
         ignored_signals: status_mask("SigIgn")? & !(1 << (SIGPIPE - 1)),
         rlimits: rlimits(),
         page_size: u32::try_from(page_size).map_err(|e| e.to_string())?,
+        securebits: capabilities_secure_bits()
+            .map_err(|e| format!("securebits: {e}"))?
+            .bits(),
     })
 }
 
@@ -324,8 +328,7 @@ fn handoff(target: &Target) -> Result<Option<StubHandoffReply>, String> {
         .map_err(str::to_string)
 }
 
-/// Replace this process with the original binary. The environment is restored to what the
-/// caller passed, so `FABRIC_IN_STUB` set by the redirect never reaches the target.
+/// Replace this process with the original binary, in the environment that the caller passed less `FABRIC_IN_STUB`. That variable only tells this stub to skip the handoff. The kernel hook marks a redirected task with a flag and leaves the environment alone.
 fn exec_local(target: &Target) -> Result<u8, String> {
     let (argv0, rest) = target
         .argv

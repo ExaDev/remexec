@@ -15,7 +15,7 @@ minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", 
 blake3 = { version = "1.5", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-rustix = { version = "1", optional = true, features = ["fs", "net", "process", "stdio", "termios"] }
+rustix = { version = "1", optional = true, features = ["fs", "net", "process", "stdio", "termios", "thread"] }
 
 [lints.rust]
 # The library crate carries `#![forbid(unsafe_code)]`; only the binary's `rawfd` module opts in

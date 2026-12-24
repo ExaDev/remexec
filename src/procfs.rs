@@ -2,10 +2,12 @@
 //! of a pipe, the userspace form of the `bpf_iter` `i_pipe` / `f_ref == 1` / `kcmp` inputs.
 
 use std::collections::BTreeMap;
-use std::io;
+use std::fs::File;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crate::bprm::{BprmExecContext, ELF_MAGIC};
+use crate::bprm::BprmExecContext;
 use crate::pipefs::PipeEndpointInspection;
 
 const O_ACCMODE: u32 = 0o3;
@@ -41,31 +43,66 @@ fn parse_u32(text: &str) -> io::Result<u32> {
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{text:?}: {e}")))
 }
 
+/// Mode bits that make an exec setuid or setgid. The setgid bit alone marks mandatory locking.
+fn is_suid_or_sgid(mode: u32) -> bool {
+    const S_ISUID: u32 = 0o4000;
+    const S_ISGID_AND_IXGRP: u32 = 0o2010;
+    mode & S_ISUID != 0 || mode & S_ISGID_AND_IXGRP == S_ISGID_AND_IXGRP
+}
+
+fn has_file_caps(path: &Path) -> io::Result<bool> {
+    match rustix::fs::getxattr_query(path, "security.capability") {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NODATA | rustix::io::Errno::NOTSUP) => Ok(false),
+        Err(e) => Err(with_path(e.into(), path)),
+    }
+}
+
+/// Root directory of `pid`: its path, and its device and inode. A bind mount of the root shares the inode, and a root of another mount can share the path.
+fn root_of(pid: u32) -> io::Result<(PathBuf, u64, u64)> {
+    let link = proc_path(pid, "root");
+    let path = std::fs::read_link(&link).map_err(|e| with_path(e, &link))?;
+    let root = std::fs::metadata(link.join("."))?;
+    Ok((path, root.dev(), root.ino()))
+}
+
 impl BprmExecContext {
-    /// Derive the safety context of process `pid` (the stub that replaced the intercepted
-    /// process) from `/proc`.
+    /// The exec that ended in the stub `pid`, which holds the intercepted binary in descriptor `execfd`, as far as `/proc` shows it. `session_pid` is a live process with the root directory and the namespaces of the session.
     ///
-    /// Kernel-internal inputs a `/proc` reader cannot see keep their permissive default
-    /// (`files->count`, `fs->users`, `PR_SET_MM_MAP`, `load_elf_binary` failure, `would_dump`).
-    /// `root_differs` is a root directory differing from the reader's own.
-    pub fn from_procfs(pid: u32, binary_name: &str) -> io::Result<Self> {
+    /// The exec has replaced the address space and the descriptor table by now, so `files_count`, `fs_users`, `mm_users`, `vfork_done`, `load_elf_failed` and `pr_set_mm_map_exe_fd` keep their permissive default: only the kernel hook can judge them. `/proc` does not show `securebits` either. The flags are those of an armed task before the exec.
+    pub fn from_procfs(
+        pid: u32,
+        execfd: i32,
+        session_pid: u32,
+        binary_name: &str,
+    ) -> io::Result<Self> {
         let fields = status_fields(pid)?;
         let uids: Vec<&str> = field(&fields, "Uid")?.split_whitespace().collect();
         let (real, effective) = match uids.as_slice() {
             [real, effective, ..] => (parse_u32(real)?, parse_u32(effective)?),
             _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "Uid field")),
         };
-        let own_root = std::fs::read_link("/proc/self/root")?;
-        let peer_root = std::fs::read_link(proc_path(pid, "root"))?;
+        let executable = proc_path(pid, &format!("fd/{execfd}"));
+        let mut magic_header = [0; 4];
+        let mut file = File::open(&executable).map_err(|e| with_path(e, &executable))?;
+        file.read_exact(&mut magic_header)
+            .map_err(|e| with_path(e, &executable))?;
+        let stat = file.metadata()?;
+        let (nsproxy, user_ns) = split_user_ns(namespaces(pid)?);
+        let (session_nsproxy, session_user_ns) = split_user_ns(namespaces(session_pid)?);
         Ok(Self {
             binary_name: binary_name.to_string(),
-            magic_header: ELF_MAGIC,
+            magic_header,
             ptraced: parse_u32(field(&fields, "TracerPid")?)? != 0,
             multi_threaded: parse_u32(field(&fields, "Threads")?)? > 1,
-            is_suid_or_sgid: real != effective,
+            is_suid_or_sgid: real != effective || is_suid_or_sgid(stat.mode()),
+            has_file_caps: has_file_caps(&executable)?,
             no_new_privs: parse_u32(field(&fields, "NoNewPrivs")?)? != 0,
             has_seccomp: parse_u32(field(&fields, "Seccomp")?)? != 0,
-            root_differs: own_root != peer_root,
+            nsproxy_differs: nsproxy != session_nsproxy,
+            user_ns_differs: user_ns != session_user_ns,
+            root_differs: root_of(pid)? != root_of(session_pid)?,
+            executable_unlinked: stat.nlink() == 0,
             ..Self::default()
         })
     }
@@ -188,6 +225,12 @@ fn namespaces(pid: u32) -> io::Result<Vec<(String, PathBuf)>> {
     }
     links.sort();
     Ok(links)
+}
+
+/// Separate the user namespace, which belongs to the credentials, from the namespaces of `nsproxy`.
+fn split_user_ns(links: Vec<(String, PathBuf)>) -> (Vec<(String, PathBuf)>, Vec<PathBuf>) {
+    let (user, nsproxy): (Vec<_>, Vec<_>) = links.into_iter().partition(|(name, _)| name == "user");
+    (nsproxy, user.into_iter().map(|(_, id)| id).collect())
 }
 
 /// Inspect the pipeline `writer -> reader` where `writer` is the producer's stdout-side

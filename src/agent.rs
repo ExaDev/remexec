@@ -29,6 +29,8 @@ pub struct StubAgentConfig {
     pub memoize_hermetic: bool,
     pub input_tree_root: Digest32,
     pub session_id: [u8; 16],
+    /// A process that has the root directory and the namespaces of the session, and that outlives the agent. An exec in another root or namespace runs locally.
+    pub session_pid: u32,
 }
 
 /// Serves stub handoffs over a unix socket, dispatching through a [`RemexecDispatcher`].
@@ -83,19 +85,6 @@ fn verify_peer(cred: &UCred, req: &StubHandoffRequest) -> Result<(), String> {
     Ok(())
 }
 
-fn exec_context(req: &StubHandoffRequest) -> io::Result<BprmExecContext> {
-    let binary_name = req.argv.first().map_or("", String::as_str);
-    #[cfg(target_os = "linux")]
-    let mut ctx = BprmExecContext::from_procfs(req.peer_cred.pid, binary_name)?;
-    #[cfg(not(target_os = "linux"))]
-    let mut ctx = BprmExecContext {
-        binary_name: binary_name.to_string(),
-        ..BprmExecContext::default()
-    };
-    ctx.std_fd_o_append = req.std_fds.iter().any(|s| s.o_append);
-    Ok(ctx)
-}
-
 impl<R: RemoteRunner + 'static> StubAgent<R> {
     pub fn new(runner: R, config: StubAgentConfig) -> Arc<Self> {
         Arc::new(Self {
@@ -139,6 +128,28 @@ impl<R: RemoteRunner + 'static> StubAgent<R> {
         stream.write_all(&framed).await
     }
 
+    /// The exec that ended in the stub which sent `req`. Without `/proc` there is nothing to compare with the session, so outside Linux only the protocol is of use.
+    fn exec_context(&self, req: &StubHandoffRequest) -> io::Result<BprmExecContext> {
+        let binary_name = req.argv.first().map_or("", String::as_str);
+        #[cfg(target_os = "linux")]
+        let ctx = BprmExecContext::from_procfs(
+            req.peer_cred.pid,
+            req.execfd,
+            self.config.session_pid,
+            binary_name,
+        )?;
+        #[cfg(not(target_os = "linux"))]
+        let ctx = BprmExecContext {
+            binary_name: binary_name.to_string(),
+            ..BprmExecContext::default()
+        };
+        Ok(BprmExecContext {
+            securebits: req.securebits,
+            std_fd_o_append: req.std_fds.iter().any(|s| s.o_append),
+            ..ctx
+        })
+    }
+
     async fn decide(&self, cred: &UCred, payload: &[u8]) -> StubHandoffReply {
         let req = match decode_handoff_request(payload) {
             Ok(req) => req,
@@ -150,7 +161,7 @@ impl<R: RemoteRunner + 'static> StubAgent<R> {
         if let Err(e) = verify_peer(cred, &req) {
             return reject(e);
         }
-        let ctx = match exec_context(&req) {
+        let ctx = match self.exec_context(&req) {
             Ok(ctx) => ctx,
             Err(e) => return reject(format!("bprm context of pid {}: {e}", req.peer_cred.pid)),
         };

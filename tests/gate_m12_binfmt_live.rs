@@ -11,11 +11,11 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use common::{agent_config, FixedExitRunner};
-use remexec::StubAgent;
+use remexec::{StubAgent, StubAgentConfig};
 use tokio::net::UnixListener;
 
 /// Bytes 9..15 of `e_ident` are padding the kernel ignores, so a marker there leaves the binary
@@ -57,8 +57,7 @@ async fn gate_m12_binfmt_misc_rule_routes_an_elf_exec_through_stub_and_agent() {
     );
     let dir = tempfile::tempdir().expect("tempdir");
     let socket = dir.path().join("stub-exec.sock");
-    let agent = StubAgent::new(FixedExitRunner(7), agent_config());
-    tokio::spawn(Arc::clone(&agent).serve(UnixListener::bind(&socket).expect("bind")));
+    let listener = UnixListener::bind(&socket).expect("bind");
 
     let stub_src = cargo_bin(&["-p", "fabric-stub-exec"], "fabric-stub-exec");
     let binfmt_src = cargo_bin(&["--bin", "remexec-binfmt"], "remexec-binfmt");
@@ -88,23 +87,30 @@ async fn gate_m12_binfmt_misc_rule_routes_an_elf_exec_through_stub_and_agent() {
         stub = stub.display(),
         marked = marked.display(),
     );
-    let socket_for_child = socket.clone();
-    let out = tokio::task::spawn_blocking(move || {
-        Command::new("unshare")
-            .args([
-                "--user",
-                "--map-root-user",
-                "--mount",
-                "--propagation",
-                "private",
-            ])
-            .args(["bash", "-c", &script])
-            .env("FABRIC_STUB_SOCK", socket_for_child)
-            .output()
-            .expect("unshare")
-    })
-    .await
-    .expect("join");
+    let child = Command::new("unshare")
+        .args([
+            "--user",
+            "--map-root-user",
+            "--mount",
+            "--propagation",
+            "private",
+        ])
+        .args(["bash", "-c", &script])
+        .env("FABRIC_STUB_SOCK", &socket)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("unshare");
+    // The namespaces that the script enters are those of the session.
+    let config = StubAgentConfig {
+        session_pid: child.id(),
+        ..agent_config()
+    };
+    let agent = StubAgent::new(FixedExitRunner(7), config);
+    tokio::spawn(Arc::clone(&agent).serve(listener));
+    let out = tokio::task::spawn_blocking(move || child.wait_with_output().expect("wait"))
+        .await
+        .expect("join");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
