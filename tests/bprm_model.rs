@@ -27,3 +27,24 @@ fn a_shared_mm_is_local_unless_the_parent_waits_in_vfork() {
     };
     assert_eq!(reason(&vfork_child), None);
 }
+
+#[test]
+fn any_securebit_keeps_the_exec_local() {
+    // SECBIT_NOROOT, SECBIT_NO_SETUID_FIXUP, SECBIT_KEEP_CAPS and SECBIT_NO_CAP_AMBIENT_RAISE, each followed by its lock.
+    for bit in 0..8 {
+        let ctx = BprmExecContext {
+            securebits: 1 << bit,
+            ..command()
+        };
+        assert_eq!(reason(&ctx), Some(BypassReason::Securebits), "bit {bit}");
+    }
+}
+
+#[test]
+fn a_privilege_raising_exec_is_local() {
+    let ctx = BprmExecContext {
+        secureexec: true,
+        ..command()
+    };
+    assert_eq!(reason(&ctx), Some(BypassReason::SecureExec));
+}

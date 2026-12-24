@@ -197,10 +197,10 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
         ),
         (
             BprmExecContext {
-                secbit_noroot: true,
+                securebits: 1,
                 ..Default::default()
             },
-            BypassReason::SecbitNoroot,
+            BypassReason::Securebits,
             true,
         ),
         (

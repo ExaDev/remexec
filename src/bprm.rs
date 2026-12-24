@@ -34,10 +34,12 @@ pub enum BypassReason {
     SuidOrSgid,
     #[error("file capabilities attached (XATTR_NAME_CAPS)")]
     FileCapabilities,
+    #[error("exec raises privilege (bprm->secureexec)")]
+    SecureExec,
     #[error("no_new_privs bit active")]
     NoNewPrivs,
-    #[error("SECBIT_NOROOT active")]
-    SecbitNoroot,
+    #[error("securebits set")]
+    Securebits,
     #[error("seccomp filter attached")]
     SeccompActive,
     #[error("non-root mount/user/pid namespace or chroot/bwrap")]
@@ -74,8 +76,11 @@ pub struct BprmExecContext {
     pub vfork_done: bool,
     pub is_suid_or_sgid: bool,
     pub has_file_caps: bool,
+    /// The exec gains privilege for any reason (`bprm->secureexec`).
+    pub secureexec: bool,
     pub no_new_privs: bool,
-    pub secbit_noroot: bool,
+    /// `cred->securebits`, where every bit counts.
+    pub securebits: u32,
     pub has_seccomp: bool,
     pub non_root_nsproxy_or_chroot: bool,
     pub would_dump_unreadable: bool,
@@ -102,8 +107,9 @@ impl Default for BprmExecContext {
             vfork_done: false,
             is_suid_or_sgid: false,
             has_file_caps: false,
+            secureexec: false,
             no_new_privs: false,
-            secbit_noroot: false,
+            securebits: 0,
             has_seccomp: false,
             non_root_nsproxy_or_chroot: false,
             would_dump_unreadable: false,
@@ -254,10 +260,12 @@ impl BprmInterceptor {
             Some((BypassReason::SuidOrSgid, true))
         } else if ctx.has_file_caps {
             Some((BypassReason::FileCapabilities, true))
+        } else if ctx.secureexec {
+            Some((BypassReason::SecureExec, true))
         } else if ctx.no_new_privs {
             Some((BypassReason::NoNewPrivs, false))
-        } else if ctx.secbit_noroot {
-            Some((BypassReason::SecbitNoroot, true))
+        } else if ctx.securebits != 0 {
+            Some((BypassReason::Securebits, true))
         } else if ctx.has_seccomp {
             Some((BypassReason::SeccompActive, false))
         } else if ctx.non_root_nsproxy_or_chroot {
