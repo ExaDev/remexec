@@ -466,6 +466,28 @@ async fn self_syscall_state_of_the_handoff_reaches_the_runner() {
 }
 
 #[tokio::test]
+async fn trace_state_and_baggage_of_the_handoff_reach_the_runner() {
+    let runner = RecordingRunner::default();
+    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    let request = StubHandoffRequest {
+        env: vec![
+            ("TRACEPARENT".into(), traceparent.into()),
+            ("TRACESTATE".into(), "fabric=1".into()),
+            ("BAGGAGE".into(), "tenant=alpha".into()),
+        ],
+        ..base_handoff(Some(traceparent))
+    };
+    dispatch(&runner, &request).await;
+    let spawned = runner.spawned.lock().unwrap();
+    let trace = spawned[0].trace.as_ref().expect("trace context");
+    assert_eq!(trace.to_traceparent(), traceparent);
+    assert_eq!(trace.tracestate.as_deref(), Some("fabric=1"));
+    assert_eq!(trace.baggage, [("tenant".to_string(), "alpha".to_string())]);
+    // The variables reach the command as they were, so its own instrumentation continues the trace.
+    assert_eq!(spawned[0].env, request.env);
+}
+
+#[tokio::test]
 async fn a_recorded_output_is_used_only_for_the_inputs_it_observed() {
     let entry = |input: u8| MemoizeEntry {
         observed_input_root: Digest32([input; 32]),
