@@ -1,6 +1,16 @@
 //! The exec state machine of the guest kernel hook: which `execve` it redirects, and what it leaves in the three flags of the task.
 
-use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision};
+use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, InterceptFlags};
+
+const ARMED: InterceptFlags = InterceptFlags {
+    intercept_armed: true,
+    skip_next_exec: false,
+    in_stub: false,
+};
+const DISARMED: InterceptFlags = InterceptFlags {
+    intercept_armed: false,
+    ..ARMED
+};
 
 fn command() -> BprmExecContext {
     BprmExecContext::default()
@@ -14,7 +24,27 @@ fn reason(ctx: &BprmExecContext) -> Option<BypassReason> {
     }
 }
 
+/// [`reason`], and the flags after the exec.
+fn exec(ctx: &BprmExecContext) -> (Option<BypassReason>, InterceptFlags) {
+    let decision = BprmInterceptor::default().evaluate_exec(ctx);
+    (reason(ctx), decision.flags_after())
+}
+
 type Edit = fn(&mut BprmExecContext);
+
+#[test]
+fn a_redirect_enters_the_stub_and_disarms() {
+    let (reason, flags) = exec(&command());
+    assert_eq!(reason, None);
+    assert_eq!(
+        flags,
+        InterceptFlags {
+            intercept_armed: false,
+            skip_next_exec: false,
+            in_stub: true,
+        }
+    );
+}
 
 #[test]
 fn a_shared_mm_is_local_unless_the_parent_waits_in_vfork() {
@@ -68,5 +98,24 @@ fn namespaces_and_the_root_directory_are_separate_predicates() {
         let mut ctx = command();
         edit(&mut ctx);
         assert_eq!(reason(&ctx), Some(expected));
+    }
+}
+
+#[test]
+fn a_new_task_inherits_only_the_armed_flag() {
+    for intercept_armed in [false, true] {
+        let parent = InterceptFlags {
+            intercept_armed,
+            skip_next_exec: true,
+            in_stub: true,
+        };
+        assert_eq!(
+            parent.after_copy_process(),
+            InterceptFlags {
+                intercept_armed,
+                skip_next_exec: false,
+                in_stub: false,
+            }
+        );
     }
 }
