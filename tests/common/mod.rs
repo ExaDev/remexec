@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use async_trait::async_trait;
+#[cfg(unix)]
 use ed25519_dalek::SigningKey;
 use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
 use fabric_schema::identity::HostId;

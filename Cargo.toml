@@ -20,7 +20,9 @@ ed25519-dalek = "2"
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
-tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+tokio = { version = "1", features = ["io-util", "net", "rt"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
@@ -28,6 +30,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 [dev-dependencies]
 serde_json = "1"
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["param", "process"] }
