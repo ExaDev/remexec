@@ -36,7 +36,8 @@ use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, Remo
 pub use agent::{StubAgent, StubAgentConfig};
 pub use binfmt::{BinfmtError, BinfmtMiscRegistration};
 pub use bprm::{
-    BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, ELF_MAGIC,
+    BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision,
+    InterceptFlags, ELF_MAGIC,
 };
 pub use fabric_stub_exec::{
     decode_handoff_request, encode_handoff, DroppedCaps, PeerCred, RlimitStat, StdFdKind,

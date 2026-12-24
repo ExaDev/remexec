@@ -60,6 +60,28 @@ pub enum BypassReason {
     LoadElfFailed,
 }
 
+/// The three exec flags that the guest kernel keeps for each task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InterceptFlags {
+    /// The next exec of this task may be redirected.
+    pub intercept_armed: bool,
+    /// The next exec of this task runs locally, and the flag is cleared by it.
+    pub skip_next_exec: bool,
+    /// The task runs the stub in place of the binary that it asked for.
+    pub in_stub: bool,
+}
+
+impl InterceptFlags {
+    /// Flags of a task that this one creates (`fork()`, `vfork()`, `posix_spawn()`).
+    pub const fn after_copy_process(self) -> Self {
+        Self {
+            intercept_armed: self.intercept_armed,
+            skip_next_exec: false,
+            in_stub: false,
+        }
+    }
+}
+
 /// Complete `fs/exec.c` `linux_binprm` + task inspection snapshot for depth-1 interception.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BprmExecContext {
@@ -148,6 +170,31 @@ pub enum InterceptDecision {
     },
 }
 
+impl InterceptDecision {
+    /// Flags of the task once `begin_new_exec` has committed the exec. A local exec always clears `skip_next_exec` and `in_stub`.
+    pub const fn flags_after(&self) -> InterceptFlags {
+        match self {
+            Self::RedirectToStub {
+                set_in_stub,
+                clear_intercept_armed,
+                ..
+            } => InterceptFlags {
+                intercept_armed: !*clear_intercept_armed,
+                skip_next_exec: false,
+                in_stub: *set_in_stub,
+            },
+            Self::RunLocal {
+                keep_intercept_armed,
+                ..
+            } => InterceptFlags {
+                intercept_armed: *keep_intercept_armed,
+                skip_next_exec: false,
+                in_stub: false,
+            },
+        }
+    }
+}
+
 /// Stock-kernel `BINFMT_MISC` fallback registration descriptor (`F`/`O`/`P` flags).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BinfmtMiscSpec {
@@ -208,11 +255,6 @@ impl BprmInterceptor {
     pub fn is_registered_wrapper(&self, binary_name: &str) -> bool {
         let base = binary_name.rsplit('/').next().unwrap_or(binary_name);
         self.registered_wrappers.iter().any(|w| w == base)
-    }
-
-    /// Evaluate child state preserved across `copy_process` (`fork()`/`vfork()`/`posix_spawn()`).
-    pub const fn inherit_across_copy_process(parent_armed: bool) -> bool {
-        parent_armed
     }
 
     /// Evaluate whether `do_execveat_common` / `begin_new_exec` redirects to `/run/fabric/stub-exec`.

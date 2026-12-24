@@ -60,11 +60,7 @@ fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
 fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
     let bprm = BprmInterceptor::default();
 
-    // 1. copy_process (vfork / posix_spawn) preserves INTERCEPT_ARMED natively.
-    assert!(BprmInterceptor::inherit_across_copy_process(true));
-    assert!(!BprmInterceptor::inherit_across_copy_process(false));
-
-    // 2. Wrapper shells (bash/sh/tmux) run locally WHILE keeping INTERCEPT_ARMED=true!
+    // 1. Wrapper shells (bash/sh/tmux) run locally WHILE keeping INTERCEPT_ARMED=true!
     for shell in ["/bin/bash", "/usr/bin/tmux", "/usr/bin/env"] {
         let ctx = BprmExecContext {
             binary_name: shell.into(),
@@ -80,7 +76,7 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
         );
     }
 
-    // 3. Depth-1 clean ELF child redirects to stub with FABRIC_IN_STUB=1, INTERCEPT_ARMED=0,
+    // 2. Depth-1 clean ELF child redirects to stub with FABRIC_IN_STUB=1, INTERCEPT_ARMED=0,
     //    comm_from_dentry=0, FD_CLOEXEC=true, and allow_write_access restored.
     let clean = BprmExecContext {
         bprm_write_denied_released: true,
@@ -97,7 +93,7 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
         }
     );
 
-    // 4. Exhaustive Seam 8 safety matrix:
+    // 3. Exhaustive Seam 8 safety matrix:
     let bypass_cases: Vec<(BprmExecContext, BypassReason, bool)> = vec![
         (
             BprmExecContext {
@@ -272,7 +268,7 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
         );
     }
 
-    // 5. BINFMT_MISC validation requires F+O+P flags simultaneously.
+    // 4. BINFMT_MISC validation requires F+O+P flags simultaneously.
     let spec = BinfmtMiscSpec::stock_fabric_default();
     assert!(spec.validate().is_ok());
     let bad = BinfmtMiscSpec {
@@ -281,7 +277,7 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
     };
     assert!(bad.validate().is_err());
 
-    // 6. #![no_std] stub-exec CBOR roundtrip enforces SO_PEERCRED & FD_CLOEXEC.
+    // 5. #![no_std] stub-exec CBOR roundtrip enforces SO_PEERCRED & FD_CLOEXEC.
     let req = base_handoff(Some(
         "00-11111111111111111111111111111111-2222222222222222-01",
     ));
