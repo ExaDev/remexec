@@ -42,8 +42,10 @@ pub enum BypassReason {
     Securebits,
     #[error("seccomp filter attached")]
     SeccompActive,
-    #[error("non-root mount/user/pid namespace or chroot/bwrap")]
-    NamespaceOrChrootMismatch,
+    #[error("namespaces differ from those of the session")]
+    NamespaceMismatch,
+    #[error("root directory differs from that of the session (chroot)")]
+    ChrootMismatch,
     #[error("non-dumpable binary (0111 / would_dump -> BINPRM_FLAGS_ENFORCE_NONDUMP)")]
     EnforceNondump,
     #[error("RLIMIT_NOFILE exhausted before dup/execfd allocation")]
@@ -82,7 +84,12 @@ pub struct BprmExecContext {
     /// `cred->securebits`, where every bit counts.
     pub securebits: u32,
     pub has_seccomp: bool,
-    pub non_root_nsproxy_or_chroot: bool,
+    /// `nsproxy` is not the one of the session.
+    pub nsproxy_differs: bool,
+    /// The user namespace is not the one of the session.
+    pub user_ns_differs: bool,
+    /// The root directory is not the one of the session.
+    pub root_differs: bool,
     pub would_dump_unreadable: bool,
     pub rlimit_nofile_exhausted: bool,
     pub std_fd_o_append: bool,
@@ -111,7 +118,9 @@ impl Default for BprmExecContext {
             no_new_privs: false,
             securebits: 0,
             has_seccomp: false,
-            non_root_nsproxy_or_chroot: false,
+            nsproxy_differs: false,
+            user_ns_differs: false,
+            root_differs: false,
             would_dump_unreadable: false,
             rlimit_nofile_exhausted: false,
             std_fd_o_append: false,
@@ -268,8 +277,10 @@ impl BprmInterceptor {
             Some((BypassReason::Securebits, true))
         } else if ctx.has_seccomp {
             Some((BypassReason::SeccompActive, false))
-        } else if ctx.non_root_nsproxy_or_chroot {
-            Some((BypassReason::NamespaceOrChrootMismatch, false))
+        } else if ctx.nsproxy_differs || ctx.user_ns_differs {
+            Some((BypassReason::NamespaceMismatch, false))
+        } else if ctx.root_differs {
+            Some((BypassReason::ChrootMismatch, false))
         } else if ctx.rlimit_nofile_exhausted {
             Some((BypassReason::RlimitNofileExhausted, false))
         } else if ctx.std_fd_o_append {

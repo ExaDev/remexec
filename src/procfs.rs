@@ -47,7 +47,7 @@ impl BprmExecContext {
     ///
     /// Kernel-internal inputs a `/proc` reader cannot see keep their permissive default
     /// (`files->count`, `fs->users`, `PR_SET_MM_MAP`, `load_elf_binary` failure, `would_dump`).
-    /// `non_root_nsproxy_or_chroot` is a root directory differing from the reader's own.
+    /// `root_differs` is a root directory differing from the reader's own.
     pub fn from_procfs(pid: u32, binary_name: &str) -> io::Result<Self> {
         let fields = status_fields(pid)?;
         let uids: Vec<&str> = field(&fields, "Uid")?.split_whitespace().collect();
@@ -65,7 +65,7 @@ impl BprmExecContext {
             is_suid_or_sgid: real != effective,
             no_new_privs: parse_u32(field(&fields, "NoNewPrivs")?)? != 0,
             has_seccomp: parse_u32(field(&fields, "Seccomp")?)? != 0,
-            non_root_nsproxy_or_chroot: own_root != peer_root,
+            root_differs: own_root != peer_root,
             ..Self::default()
         })
     }

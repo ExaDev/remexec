@@ -208,7 +208,7 @@ fn gate_m12_bprm_context_is_read_from_the_live_process() {
     let pid = std::process::id();
     let ctx = BprmExecContext::from_procfs(pid, "/usr/bin/rustc").expect("procfs context");
     assert!(ctx.multi_threaded, "the test harness runs several threads");
-    assert!(!ctx.ptraced && !ctx.is_suid_or_sgid && !ctx.non_root_nsproxy_or_chroot);
+    assert!(!ctx.ptraced && !ctx.is_suid_or_sgid && !ctx.root_differs);
     assert_eq!(ctx.binary_name, "/usr/bin/rustc");
 }
 

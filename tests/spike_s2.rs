@@ -213,10 +213,26 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
         ),
         (
             BprmExecContext {
-                non_root_nsproxy_or_chroot: true,
+                nsproxy_differs: true,
                 ..Default::default()
             },
-            BypassReason::NamespaceOrChrootMismatch,
+            BypassReason::NamespaceMismatch,
+            false,
+        ),
+        (
+            BprmExecContext {
+                user_ns_differs: true,
+                ..Default::default()
+            },
+            BypassReason::NamespaceMismatch,
+            false,
+        ),
+        (
+            BprmExecContext {
+                root_differs: true,
+                ..Default::default()
+            },
+            BypassReason::ChrootMismatch,
             false,
         ),
         (
