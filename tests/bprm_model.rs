@@ -14,6 +14,8 @@ fn reason(ctx: &BprmExecContext) -> Option<BypassReason> {
     }
 }
 
+type Edit = fn(&mut BprmExecContext);
+
 #[test]
 fn a_shared_mm_is_local_unless_the_parent_waits_in_vfork() {
     let shared = BprmExecContext {
@@ -47,4 +49,24 @@ fn a_privilege_raising_exec_is_local() {
         ..command()
     };
     assert_eq!(reason(&ctx), Some(BypassReason::SecureExec));
+}
+
+#[test]
+fn namespaces_and_the_root_directory_are_separate_predicates() {
+    let cases: [(Edit, BypassReason); 3] = [
+        (
+            |c| c.nsproxy_differs = true,
+            BypassReason::NamespaceMismatch,
+        ),
+        (
+            |c| c.user_ns_differs = true,
+            BypassReason::NamespaceMismatch,
+        ),
+        (|c| c.root_differs = true, BypassReason::ChrootMismatch),
+    ];
+    for (edit, expected) in cases {
+        let mut ctx = command();
+        edit(&mut ctx);
+        assert_eq!(reason(&ctx), Some(expected));
+    }
 }
