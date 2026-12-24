@@ -48,6 +48,8 @@ pub enum BypassReason {
     ChrootMismatch,
     #[error("non-dumpable binary (0111 / would_dump -> BINPRM_FLAGS_ENFORCE_NONDUMP)")]
     EnforceNondump,
+    #[error("executable has no name left (unlinked or memfd)")]
+    UnlinkedExecutable,
     #[error("RLIMIT_NOFILE exhausted before dup/execfd allocation")]
     RlimitNofileExhausted,
     #[error("std fd opened with O_APPEND")]
@@ -113,6 +115,8 @@ pub struct BprmExecContext {
     /// The root directory is not the one of the session.
     pub root_differs: bool,
     pub would_dump_unreadable: bool,
+    /// The file has no link left, as with a deleted binary or a memfd, so no other host can open it by name.
+    pub executable_unlinked: bool,
     pub rlimit_nofile_exhausted: bool,
     pub std_fd_o_append: bool,
     pub pr_set_mm_map_exe_fd: bool,
@@ -144,6 +148,7 @@ impl Default for BprmExecContext {
             user_ns_differs: false,
             root_differs: false,
             would_dump_unreadable: false,
+            executable_unlinked: false,
             rlimit_nofile_exhausted: false,
             std_fd_o_append: false,
             pr_set_mm_map_exe_fd: false,
@@ -297,6 +302,8 @@ impl BprmInterceptor {
             Some((BypassReason::LoadElfFailed, false))
         } else if ctx.would_dump_unreadable {
             Some((BypassReason::EnforceNondump, true))
+        } else if ctx.executable_unlinked {
+            Some((BypassReason::UnlinkedExecutable, false))
         } else if ctx.ptraced {
             Some((BypassReason::Ptraced, false))
         } else if ctx.multi_threaded {
