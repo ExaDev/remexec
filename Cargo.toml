@@ -11,8 +11,8 @@ resolver = "2"
 members = [".", "crates/stub-exec"]
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "d58aca9d14cc8e57ce8fd11d5e9f86679810768c" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "d58aca9d14cc8e57ce8fd11d5e9f86679810768c" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e9a126790c900f842da7715626354936081281be" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "e9a126790c900f842da7715626354936081281be" }
 fabric-stub-exec = { path = "crates/stub-exec" }
 async-trait = "0.1"
 blake3 = "1.5"
