@@ -313,6 +313,8 @@ async fn a_signal_reaches_the_microvm_of_the_session_and_an_ended_session_has_no
     let id = GuestExecId([3; 16]);
     let missing = pool.signal(SESSION, id, 15, false).await;
     assert!(matches!(missing, Err(FabricError::NotFound(_))));
+    pool.forget(SESSION).await.unwrap();
+    assert_eq!(pool.sessions(), 0);
 
     pool.prepare(SESSION, &snapshot(5)).await.unwrap();
     pool.host().take();
@@ -328,6 +330,7 @@ async fn a_signal_reaches_the_microvm_of_the_session_and_an_ended_session_has_no
         [Event::Call(0, Box::new(signal)), Event::Stop(0)]
     );
     assert!(pool.signal(SESSION, id, 15, true).await.is_err());
+    assert_eq!(pool.sessions(), 0);
 }
 
 /// The parent records how many commands had been sent when it flushed.

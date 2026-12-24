@@ -33,7 +33,7 @@ pub fn needs_memory(host: &HostLoad) -> bool {
 pub trait WarmVmHost: Send + Sync {
     type Vm: Clone + Send + Sync;
 
-    /// Start a microVM whose root filesystem is `rootfs`, and wait until its guest agent answers.
+    /// Start a microVM whose root filesystem is `rootfs`, and wait until its guest agent answers. When the caller stops waiting, nothing of the microVM may be left, because the pool does not know it yet.
     async fn boot(&self, session: [u8; 16], rootfs: &RootfsSnapshot) -> FabricResult<Self::Vm>;
 
     /// Whether the microVM still runs.
@@ -105,6 +105,12 @@ impl<H: WarmVmHost> WarmPool<H> {
         }
     }
 
+    /// Number of sessions that the pool keeps a place for.
+    pub fn sessions(&self) -> usize {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.len()
+    }
+
     pub const fn host(&self) -> &H {
         &self.host
     }
@@ -120,12 +126,16 @@ impl<H: WarmVmHost> WarmPool<H> {
         Arc::clone(slot)
     }
 
+    /// The slot of `session`, if it ever had a command here and has not ended.
+    fn existing_slot(&self, session: [u8; 16]) -> Option<SharedSlot<H::Vm>> {
+        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
+        slots.get(&session).map(Arc::clone)
+    }
+
     /// Whether `slot` is still the one of `session`, and [`Self::forget`] has not removed it.
     fn is_current(&self, session: [u8; 16], slot: &SharedSlot<H::Vm>) -> bool {
-        let slots = self.slots.lock().unwrap_or_else(PoisonError::into_inner);
-        slots
-            .get(&session)
-            .is_some_and(|current| Arc::ptr_eq(current, slot))
+        self.existing_slot(session)
+            .is_some_and(|current| Arc::ptr_eq(&current, slot))
     }
 
     /// The microVM of `session` with `rootfs` visible in it, counted as busy until the second value is dropped.
@@ -225,7 +235,10 @@ impl<H: WarmVmHost> WarmPool<H> {
         signal: u32,
         all: bool,
     ) -> FabricResult<()> {
-        let vm = self.slot(session).vm.lock().await.clone();
+        let vm = match self.existing_slot(session) {
+            Some(slot) => slot.vm.lock().await.clone(),
+            None => None,
+        };
         let vm = vm.ok_or_else(|| {
             FabricError::NotFound("the session has no warm microVM on this host".into())
         })?;
@@ -293,7 +306,9 @@ impl<H: WarmVmHost> WarmPool<H> {
     ///
     /// The error of the microVM that did not stop. It then stays in the pool.
     pub async fn forget(&self, session: [u8; 16]) -> FabricResult<()> {
-        let slot = self.slot(session);
+        let Some(slot) = self.existing_slot(session) else {
+            return Ok(());
+        };
         let mut held = slot.vm.lock().await;
         if let Some(vm) = held.as_ref() {
             self.host.stop(vm).await?;
