@@ -8,7 +8,9 @@ use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricResult, RemoteRunner};
-use remexec::{GuestProfile, StdFdKind, StdFdStat, StubAgentConfig};
+#[cfg(unix)]
+use remexec::StubAgentConfig;
+use remexec::{GuestProfile, StdFdKind, StdFdStat};
 
 /// A runner whose every remote process exits with a fixed code.
 pub struct FixedExitRunner(pub i32);
@@ -65,6 +67,7 @@ pub fn std_fds(kinds: [StdFdKind; 3]) -> Vec<StdFdStat> {
         .collect()
 }
 
+#[cfg(unix)]
 pub fn agent_config() -> StubAgentConfig {
     StubAgentConfig {
         guest: guest_profile(),

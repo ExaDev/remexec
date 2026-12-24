@@ -1,5 +1,6 @@
 //! Gate M12 (B6), portable half: the framed handoff protocol between a stub and the agent over a
 //! real unix socket, including `SO_PEERCRED` verification. Runs on Linux and macOS hosts.
+#![cfg(unix)]
 
 mod common;
 
