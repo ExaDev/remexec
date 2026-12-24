@@ -28,6 +28,8 @@ pub enum BypassReason {
     SharedFilesTable,
     #[error("shared fs_struct (fs->users > 1, CLONE_FS)")]
     SharedFsStruct,
+    #[error("shared address space outside vfork (mm->mm_users > 1, CLONE_VM)")]
+    SharedMm,
     #[error("setuid/setgid binary (e.g. sudo)")]
     SuidOrSgid,
     #[error("file capabilities attached (XATTR_NAME_CAPS)")]
@@ -66,6 +68,10 @@ pub struct BprmExecContext {
     pub multi_threaded: bool,
     pub files_count: u32,
     pub fs_users: u32,
+    /// Users of the address space that the exec replaces (`mm->mm_users`).
+    pub mm_users: u32,
+    /// The parent waits in `vfork()` for this exec (`task->vfork_done`), which explains a second user of the address space.
+    pub vfork_done: bool,
     pub is_suid_or_sgid: bool,
     pub has_file_caps: bool,
     pub no_new_privs: bool,
@@ -92,6 +98,8 @@ impl Default for BprmExecContext {
             multi_threaded: false,
             files_count: 1,
             fs_users: 1,
+            mm_users: 1,
+            vfork_done: false,
             is_suid_or_sgid: false,
             has_file_caps: false,
             no_new_privs: false,
@@ -240,6 +248,8 @@ impl BprmInterceptor {
             Some((BypassReason::SharedFilesTable, false))
         } else if ctx.fs_users > 1 {
             Some((BypassReason::SharedFsStruct, false))
+        } else if ctx.mm_users > 1 && !ctx.vfork_done {
+            Some((BypassReason::SharedMm, false))
         } else if ctx.is_suid_or_sgid {
             Some((BypassReason::SuidOrSgid, true))
         } else if ctx.has_file_caps {
