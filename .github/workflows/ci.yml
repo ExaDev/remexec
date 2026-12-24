@@ -37,3 +37,89 @@ jobs:
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env PATH=$PATH HOME=$HOME CARGO=$(rustup which cargo)"
           cargo test --test gate_m12_binfmt_live --test session_baseline_live -- --ignored
+
+  # The exec hook changes the kernel itself, so its tests run in a virtual machine that boots the patched kernel.
+  guest-kernel:
+    runs-on: ubuntu-latest
+    env:
+      KERNEL_VERSION: "6.18"
+      KERNEL_SHA256: 9106a4605da9e31ff17659d958782b815f9591ab308d03b0ee21aad6c7dced4b
+      TARGET: x86_64-unknown-linux-musl
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install the target of the static programs
+        run: rustup target add "$TARGET"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the tools of the kernel build and of the virtual machine
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes bc bison busybox-static cpio flex libelf-dev musl-tools qemu-system-x86
+      - name: Fetch the kernel
+        run: |
+          curl --fail --silent --show-error --location --output linux.tar.xz "https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz"
+          echo "${KERNEL_SHA256}  linux.tar.xz" | sha256sum --check
+          mkdir linux
+          tar --extract --file linux.tar.xz --directory linux --strip-components 1
+        working-directory: ${{ runner.temp }}
+      - name: Apply the patch
+        run: patch --directory "$RUNNER_TEMP/linux" --strip 1 --fuzz 0 < kernel/exec-intercept.patch
+      - name: Build the kernel
+        run: |
+          make tinyconfig
+          scripts/config --enable 64BIT --enable WERROR --enable SMP --enable PCI --enable ACPI --enable PRINTK --enable BUG --enable MULTIUSER \
+            --enable TTY --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable BLK_DEV_INITRD \
+            --enable BINFMT_ELF --enable BINFMT_SCRIPT --enable EXEC_INTERCEPT \
+            --enable PROC_FS --enable SYSFS --enable DEBUG_FS --enable DEVTMPFS --enable SHMEM --enable TMPFS --enable TMPFS_XATTR \
+            --enable NET --enable UNIX --enable NAMESPACES --enable NET_NS --enable USER_NS --enable SECCOMP --enable SECCOMP_FILTER \
+            --enable FUTEX --enable EPOLL --enable EVENTFD --enable SIGNALFD --enable TIMERFD --enable POSIX_TIMERS --enable FILE_LOCKING \
+            --disable SLUB_TINY --enable DEBUG_KERNEL --enable KASAN --enable PROVE_LOCKING --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_KMEMLEAK --set-val FRAME_WARN 2048
+          make olddefconfig
+          for option in ACPI EXEC_INTERCEPT TMPFS_XATTR USER_NS NET_NS SECCOMP_FILTER KASAN PROVE_LOCKING DEBUG_KMEMLEAK; do
+            grep --line-regexp "CONFIG_${option}=y" .config
+          done
+          make --jobs "$(nproc)" W=1 fs/exec_intercept.o
+          make --jobs "$(nproc)" bzImage
+        working-directory: ${{ runner.temp }}/linux
+      - name: Build the static programs
+        run: |
+          mkdir --parents "$RUNNER_TEMP"/root/{bin,dev,live,proc,sys,tmp}
+          cargo build --package fabric-stub-exec --target "$TARGET" --bins --examples
+          cp "target/$TARGET/debug/fabric-stub-exec" "$RUNNER_TEMP/root/live/stub"
+          cp "target/$TARGET/debug/examples/exec_probe" "$RUNNER_TEMP/root/live/probe"
+          cp /bin/busybox "$RUNNER_TEMP/root/bin/busybox"
+          cp /bin/busybox "$RUNNER_TEMP/root/live/busybox"
+          cargo test --no-run --target "$TARGET" --test exec_intercept_live --message-format json > messages.json
+          cp "$(jq --raw-output 'select(.reason == "compiler-artifact" and .target.name == "exec_intercept_live") | .executable' messages.json)" "$RUNNER_TEMP/root/live/tests"
+      - name: Run the tests on the patched kernel
+        run: |
+          cat > root/init <<'INIT'
+          #!/bin/busybox sh
+          /bin/busybox --install -s /bin
+          export PATH=/bin EXEC_LIVE_DIR=/live RUST_BACKTRACE=1
+          mount -t proc proc /proc
+          mount -t sysfs sysfs /sys
+          mount -t debugfs debugfs /sys/kernel/debug
+          mount -t devtmpfs devtmpfs /dev
+          uname -a
+          echo "processors: $(nproc)"
+          /live/tests --ignored --nocapture
+          echo "exit status of the tests: $?"
+          # The scan skips allocations that are younger than five seconds.
+          sleep 6
+          echo scan > /sys/kernel/debug/kmemleak
+          echo scan > /sys/kernel/debug/kmemleak
+          cat /sys/kernel/debug/kmemleak
+          reboot -f
+          INIT
+          chmod +x root/init
+          (cd root && find . | cpio --quiet --create --format newc --owner 0:0) > initramfs
+          sudo chmod a+rw /dev/kvm
+          timeout 600 qemu-system-x86_64 -accel kvm -cpu host -smp 2 -m 2G -nographic -no-reboot -nic none \
+            -kernel linux/arch/x86/boot/bzImage -initrd initramfs -append 'console=ttyS0 loglevel=5 panic=-1' | tee console.log
+          tr --delete '\r' < console.log > guest.log
+          grep --line-regexp 'processors: 2' guest.log
+          grep --line-regexp 'exit status of the tests: 0' guest.log
+          grep --extended-regexp '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' guest.log
+          ! grep --extended-regexp 'WARNING:|BUG:|Oops|KASAN|unreferenced object' guest.log
+        working-directory: ${{ runner.temp }}

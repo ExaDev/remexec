@@ -33,7 +33,7 @@ tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [target.'cfg(unix)'.dev-dependencies]
-rustix = { version = "1", features = ["param", "process"] }
+rustix = { version = "1", features = ["fs", "param", "process", "thread"] }
 
 [lints.rust]
 unsafe_code = "forbid"
