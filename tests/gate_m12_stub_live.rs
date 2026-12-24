@@ -7,14 +7,14 @@
 
 mod common;
 
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use common::{agent_config, FixedExitRunner};
-use fabric_stub_exec::StubHandoffRequest;
+use fabric_stub_exec::{StdFdKind, StubHandoffRequest};
 use remexec::procfs::{inspect_pipeline, pipe_holders, pipe_inode_of, Coverage, PipeEnd};
 use remexec::{
     evaluate_pipefs_cutthrough, BprmExecContext, PipeRejectReason, PipefsCutThroughDecision,
@@ -128,6 +128,58 @@ async fn gate_m12_stub_hands_off_to_the_agent_and_exits_with_the_remote_code() {
     );
     assert!(req.env.iter().all(|(k, _)| k != "FABRIC_IN_STUB"));
     assert_eq!(req.peer_cred.uid, rustix::process::getuid().as_raw());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn gate_m12_stub_reports_the_self_syscall_state_of_its_caller() {
+    let h = harness(7);
+    let files = tempfile::tempdir().expect("tempdir");
+    let input_path = files.path().join("input");
+    std::fs::write(&input_path, b"consumed|remaining").expect("write input");
+    let mut input = std::fs::File::open(&input_path).expect("open input");
+    input.seek(SeekFrom::Start(9)).expect("seek");
+    let output = std::fs::File::create(files.path().join("output")).expect("create output");
+
+    let (stub, socket) = (h.stub.clone(), h.socket.clone());
+    let status = tokio::task::spawn_blocking(move || {
+        Command::new("/bin/sh")
+            .args([
+                "-c",
+                "umask 027; ulimit -Sn 64; trap '' USR1; exec \"$0\" --direct /bin/true",
+            ])
+            .arg(stub)
+            .env("FABRIC_STUB_SOCK", socket)
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::from(output))
+            .stderr(Stdio::null())
+            .status()
+            .expect("run stub")
+    })
+    .await
+    .expect("join");
+    assert_eq!(status.code(), Some(7));
+
+    let handled = h.agent.handled();
+    let [req]: [StubHandoffRequest; 1] = handled.try_into().expect("exactly one handoff");
+    assert_eq!(
+        req.std_fds.iter().map(|s| s.kind).collect::<Vec<_>>(),
+        [
+            StdFdKind::RegularFile {
+                content_blake3: Some(*blake3::hash(b"remaining").as_bytes())
+            },
+            StdFdKind::RegularFile {
+                content_blake3: None
+            },
+            StdFdKind::DevNull,
+        ]
+    );
+    assert_eq!(req.umask, 0o027);
+    // SIGUSR1 is signal 10 and SIGPIPE signal 13 on x86-64 and arm64.
+    assert_eq!(req.ignored_signals & (1 << 9 | 1 << 12), 1 << 9);
+    // RLIMIT_NOFILE is resource 7 on x86-64 and arm64.
+    let nofile = req.rlimits.iter().find(|limit| limit.resource == 7);
+    assert_eq!(nofile.expect("RLIMIT_NOFILE").soft, 64);
+    assert_eq!(req.page_size as usize, rustix::param::page_size());
 }
 
 #[tokio::test(flavor = "multi_thread")]

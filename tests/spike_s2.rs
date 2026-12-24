@@ -1,15 +1,24 @@
 //! Spike S2 & Seams 2, 3, 8 verification suite for `remexec`.
 
+mod common;
+
+use common::{guest_profile, std_fds};
 use ed25519_dalek::SigningKey;
+use fabric_schema::exec::{
+    HermeticMemoizeKey, MemoizeEntry, MemoizeOutput, MemoizeStdin, MemoizeTarget, StdioMode,
+};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
 use fabric_stub_exec::decode_handoff_request;
+use fabric_traits::{ExecProcessHandle, ExecSpec, FabricResult, RemoteRunner};
 use remexec::{
     encode_handoff, evaluate_pipefs_cutthrough, BinfmtMiscSpec, BprmExecContext, BprmInterceptor,
-    BypassReason, DispatchOutcome, HermeticMemoizeCache, InterceptDecision,
+    BypassReason, DispatchOutcome, DroppedCaps, HermeticMemoizeCache, InterceptDecision,
     LocalSimulatedRemoteRunner, PeerCred, PipeEndpointInspection, PipeRejectReason,
-    PipefsCutThroughDecision, RemexecDispatcher, StdFdStat, StubHandoffRequest,
+    PipefsCutThroughDecision, RemexecDispatcher, RlimitStat, StdFdKind, StubHandoffRequest,
 };
+
+const TERMINAL: StdFdKind = StdFdKind::Tty { rows: 24, cols: 80 };
 
 fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
     StubHandoffRequest {
@@ -24,28 +33,26 @@ fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
         env: vec![("PATH".into(), "/usr/bin".into())],
         cwd: "/workspace".into(),
         umask: 0o022,
-        sigprocmask: 0,
-        dropped_caps: 0,
+        sigprocmask: 2,
+        dropped_caps: DroppedCaps {
+            bounding: 1,
+            inheritable: 2,
+            ambient: 4,
+        },
         tcgetpgrp: 4242,
         groups: vec![1000, 100],
-        std_fds: vec![
-            StdFdStat {
-                fd: 0,
-                mode: 0o10600,
-                is_pipe_or_tty: true,
-                o_append: false,
-            },
-            StdFdStat {
-                fd: 1,
-                mode: 0o10600,
-                is_pipe_or_tty: true,
-                o_append: false,
-            },
-        ],
+        std_fds: std_fds([StdFdKind::DevNull, TERMINAL, TERMINAL]),
         traceparent: traceparent.map(ToOwned::to_owned),
         tracestate: Some("fabric=1".into()),
         baggage: vec![("tenant".into(), "alpha".into())],
         binary_blake3: vec![0x5a; 32],
+        ignored_signals: 8,
+        rlimits: vec![RlimitStat {
+            resource: 7,
+            soft: 1024,
+            hard: u64::MAX,
+        }],
+        page_size: 4096,
     }
 }
 
@@ -332,49 +339,218 @@ fn spike_s2_pipefs_cutthrough_and_2level_hermetic_memoize() {
     let sk = SigningKey::from_bytes(&[7u8; 32]);
     let vk = sk.verifying_key();
     let kid = HostId(vk.to_bytes());
-    let key = HermeticMemoizeCache::compute_input_digest(
-        Digest32([1; 32]),
-        &["cc".into(), "-O2".into()],
-        &[],
-        Digest32([2; 32]),
-    );
+    let guest = guest_profile();
+    let key_for = |cpu_isa: &str| HermeticMemoizeKey {
+        target: MemoizeTarget {
+            arch: "x86_64".into(),
+            cpu_isa: cpu_isa.into(),
+            cpu_abi_profile: guest.cpu_abi_profile.clone(),
+            guest_page_size: 4096,
+            runtime_id: guest.runtime_id.clone(),
+            artifact_root: guest.artifact_root,
+            binary_hash: Digest32([1; 32]),
+        },
+        argv: vec!["cc".into(), "-O2".into()],
+        filtered_env: vec![],
+        cwd: "/".into(),
+        umask: 0o022,
+        uid: 1000,
+        gid: 1000,
+        groups: vec![],
+        stdin: MemoizeStdin::DevNull,
+        stdout: MemoizeOutput::Capture,
+        stderr: MemoizeOutput::Capture,
+    };
+    let (key, scalar_key) = (key_for("avx512"), key_for("scalar"));
+    let (inputs, other_inputs) = (Digest32([2; 32]), Digest32([3; 32]));
+    let entry = MemoizeEntry {
+        observed_input_root: inputs,
+        output_root: Digest32([9; 32]),
+    };
 
     // Non-zero exit (SIGKILL/137 or failure) NEVER emits COSE_Sign1 receipt or cache entry!
-    assert!(cache
-        .record_clean_exit(
-            "x86_64",
-            "x86_64-v4-avx512",
-            key,
-            Digest32([9; 32]),
-            137,
-            &sk,
-            kid
-        )
-        .unwrap()
-        .is_none());
-    assert!(cache
-        .lookup("x86_64", "x86_64-v4-avx512", key, &vk)
-        .is_none());
+    let killed = cache.record_clean_exit(&key, entry, 137, &sk, kid);
+    assert!(killed.unwrap().is_none());
+    assert!(cache.lookup(&key, inputs, &vk).unwrap().is_none());
 
-    // Exit 0 caches cleanly under exact `(arch, cpu_isa_profile)`, unreachable from scalar profile!
-    assert!(cache
-        .record_clean_exit(
-            "x86_64",
-            "x86_64-v4-avx512",
-            key,
-            Digest32([9; 32]),
+    // Exit 0 is found under its own key and inputs only.
+    let clean = cache.record_clean_exit(&key, entry, 0, &sk, kid);
+    assert!(clean.unwrap().is_some());
+    let hit = cache.lookup(&key, inputs, &vk).unwrap().unwrap();
+    assert_eq!(hit.output_cas_root, entry.output_root);
+    assert!(cache.lookup(&scalar_key, inputs, &vk).unwrap().is_none());
+    assert!(cache.lookup(&key, other_inputs, &vk).unwrap().is_none());
+
+    // A receipt from another signer is not accepted.
+    let stranger = SigningKey::from_bytes(&[8u8; 32]).verifying_key();
+    assert!(cache.lookup(&key, inputs, &stranger).unwrap().is_none());
+}
+
+/// Runner that keeps the specification it was asked to run and offers fixed memoize entries.
+#[derive(Default)]
+struct RecordingRunner {
+    spawned: std::sync::Mutex<Vec<ExecSpec>>,
+    keys: std::sync::Mutex<Vec<HermeticMemoizeKey>>,
+    entries: Vec<MemoizeEntry>,
+}
+
+#[async_trait::async_trait]
+impl RemoteRunner for &RecordingRunner {
+    async fn spawn(&self, _session: [u8; 16], spec: ExecSpec) -> FabricResult<ExecProcessHandle> {
+        self.spawned.lock().unwrap().push(spec);
+        Ok(ExecProcessHandle {
+            exec_id: [9; 16],
+            remote_host_id: HostId([0x44; 32]),
+            cutthrough_upgraded: false,
+        })
+    }
+    async fn signal_pgroup(&self, _exec_id: [u8; 16], _sig: i32) -> FabricResult<()> {
+        Ok(())
+    }
+    async fn resize_pty(&self, _exec_id: [u8; 16], _rows: u16, _cols: u16) -> FabricResult<()> {
+        Ok(())
+    }
+    async fn wait(&self, _exec_id: [u8; 16]) -> FabricResult<i32> {
+        Ok(0)
+    }
+    async fn upgrade_pipefs_cutthrough(&self, _exec_id: [u8; 16], _pid: u32) -> FabricResult<bool> {
+        Ok(true)
+    }
+    async fn lookup_hermetic_memoize(
+        &self,
+        key: &HermeticMemoizeKey,
+    ) -> FabricResult<Vec<MemoizeEntry>> {
+        self.keys.lock().unwrap().push(key.clone());
+        Ok(self.entries.clone())
+    }
+}
+
+/// Dispatch `req` with memoization on, against the input root `[0xBB; 32]`.
+async fn dispatch(runner: &RecordingRunner, req: &StubHandoffRequest) -> DispatchOutcome {
+    let vk = SigningKey::from_bytes(&[5u8; 32]).verifying_key();
+    RemexecDispatcher::new(runner)
+        .dispatch_handoff(
+            [1u8; 16],
+            &BprmExecContext::default(),
+            req,
+            &guest_profile(),
+            Digest32([0xBB; 32]),
+            &vk,
+            true,
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn self_syscall_state_of_the_handoff_reaches_the_runner() {
+    let runner = RecordingRunner::default();
+    dispatch(&runner, &base_handoff(None)).await;
+    let spawned = runner.spawned.lock().unwrap();
+    let state = &spawned[0].state;
+    assert!(spawned[0].memoize_hermetic);
+    assert_eq!(
+        (state.umask, state.groups.as_slice()),
+        (0o022, &[1000, 100][..])
+    );
+    assert_eq!((state.signals.blocked, state.signals.ignored), (2, 8));
+    let caps = state.dropped_caps;
+    assert_eq!((caps.bounding, caps.inheritable, caps.ambient), (1, 2, 4));
+    let limit = state.rlimits[0];
+    assert_eq!(
+        (limit.resource, limit.soft, limit.hard),
+        (7, 1024, u64::MAX)
+    );
+    assert_eq!(state.foreground_pgid, Some(4242));
+    assert_eq!(state.stdout, StdioMode::Tty { rows: 24, cols: 80 });
+}
+
+#[tokio::test]
+async fn a_recorded_output_is_used_only_for_the_inputs_it_observed() {
+    let entry = |input: u8| MemoizeEntry {
+        observed_input_root: Digest32([input; 32]),
+        output_root: Digest32([input + 1; 32]),
+    };
+    let req = StubHandoffRequest {
+        std_fds: std_fds([StdFdKind::DevNull; 3]),
+        ..base_handoff(None)
+    };
+    let stale = RecordingRunner {
+        entries: vec![entry(0xB0)],
+        ..RecordingRunner::default()
+    };
+    let outcome = dispatch(&stale, &req).await;
+    assert!(
+        matches!(outcome, DispatchOutcome::DispatchedRemote { .. }),
+        "{outcome:?}"
+    );
+
+    let current = RecordingRunner {
+        entries: vec![entry(0xB0), entry(0xBB)],
+        ..RecordingRunner::default()
+    };
+    assert_eq!(
+        dispatch(&current, &req).await,
+        DispatchOutcome::HermeticCacheHit {
+            output_cas_root: Digest32([0xBC; 32])
+        }
+    );
+    let key = current.keys.lock().unwrap()[0].clone();
+    assert_eq!(key.target.guest_page_size, 4096);
+    assert_eq!(key.target.binary_hash, Digest32([0x5a; 32]));
+    assert_eq!(key.target.artifact_root, guest_profile().artifact_root);
+}
+
+#[tokio::test]
+async fn pipes_and_output_redirections_bypass_memoization() {
+    let file = StdFdKind::RegularFile {
+        content_blake3: None,
+    };
+    let null = StdFdKind::DevNull;
+    for kinds in [
+        [StdFdKind::Pipe, null, null],
+        [null, StdFdKind::Pipe, null],
+        [null, null, StdFdKind::Pipe],
+        [null, file, null],
+        [null, null, file],
+    ] {
+        let runner = RecordingRunner {
+            entries: vec![MemoizeEntry {
+                observed_input_root: Digest32([0xBB; 32]),
+                output_root: Digest32([1; 32]),
+            }],
+            ..RecordingRunner::default()
+        };
+        let req = StubHandoffRequest {
+            std_fds: std_fds(kinds),
+            ..base_handoff(None)
+        };
+        let outcome = dispatch(&runner, &req).await;
+        assert!(
+            matches!(outcome, DispatchOutcome::DispatchedRemote { .. }),
+            "{kinds:?}"
+        );
+        assert!(
+            runner.keys.lock().unwrap().is_empty(),
+            "{kinds:?} was looked up"
+        );
+        assert!(
+            !runner.spawned.lock().unwrap()[0].memoize_hermetic,
+            "{kinds:?}"
+        );
+
+        let sk = SigningKey::from_bytes(&[5u8; 32]);
+        let recorded = RemexecDispatcher::new(&runner).record_completion(
+            &req,
+            &guest_profile(),
+            Digest32([0xBB; 32]),
+            Digest32([1; 32]),
             0,
             &sk,
-            kid
-        )
-        .unwrap()
-        .is_some());
-    assert!(cache
-        .lookup("x86_64", "x86_64-v4-avx512", key, &vk)
-        .is_some());
-    assert!(cache
-        .lookup("x86_64", "x86_64-v2-scalar", key, &vk)
-        .is_none());
+            HostId(sk.verifying_key().to_bytes()),
+        );
+        assert!(!recorded.unwrap(), "{kinds:?} was recorded");
+    }
 }
 
 #[tokio::test]
@@ -389,22 +565,12 @@ async fn remexec_dispatcher_end_to_end_remote_and_hermetic_hit() {
     let req = base_handoff(Some(
         "00-abcdef0123456789abcdef0123456789-0123456789abcdef-01",
     ));
-    let bin = Digest32([0xAA; 32]);
+    let guest = guest_profile();
     let tree = Digest32([0xBB; 32]);
 
     // First dispatch misses cache -> spawns remotely + upgrades pipefs cleanly!
     let out1 = disp
-        .dispatch_handoff(
-            [1u8; 16],
-            &ctx,
-            &req,
-            "x86_64",
-            "x86_64-v3",
-            bin,
-            tree,
-            &vk,
-            true,
-        )
+        .dispatch_handoff([1u8; 16], &ctx, &req, &guest, tree, &vk, true)
         .await
         .unwrap();
     let handle = match out1 {
@@ -432,31 +598,10 @@ async fn remexec_dispatcher_end_to_end_remote_and_hermetic_hit() {
     // Record clean completion -> second identical hermetic call hits Level 2 cache in O(1)!
     let out_root = Digest32([0xCC; 32]);
     assert!(disp
-        .record_completion(
-            "x86_64",
-            "x86_64-v3",
-            bin,
-            &req.argv,
-            &req.env,
-            tree,
-            out_root,
-            0,
-            &sk,
-            kid
-        )
+        .record_completion(&req, &guest, tree, out_root, 0, &sk, kid)
         .unwrap());
     let out2 = disp
-        .dispatch_handoff(
-            [2u8; 16],
-            &ctx,
-            &req,
-            "x86_64",
-            "x86_64-v3",
-            bin,
-            tree,
-            &vk,
-            true,
-        )
+        .dispatch_handoff([2u8; 16], &ctx, &req, &guest, tree, &vk, true)
         .await
         .unwrap();
     assert_eq!(

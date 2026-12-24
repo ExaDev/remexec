@@ -11,8 +11,8 @@ resolver = "2"
 members = [".", "crates/stub-exec"]
 
 [dependencies]
-fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
-fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "a0f04a0453dd6a1fa21444075113168cdcf31553" }
+fabric-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "d58aca9d14cc8e57ce8fd11d5e9f86679810768c" }
+fabric-traits = { git = "https://github.com/ExaDev/fabric.git", rev = "d58aca9d14cc8e57ce8fd11d5e9f86679810768c" }
 fabric-stub-exec = { path = "crates/stub-exec" }
 async-trait = "0.1"
 blake3 = "1.5"
@@ -26,7 +26,7 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
-rustix = { version = "1", features = ["process"] }
+rustix = { version = "1", features = ["param", "process"] }
 serde_json = "1"
 tempfile = "3"
 

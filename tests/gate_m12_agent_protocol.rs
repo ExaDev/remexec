@@ -5,10 +5,10 @@ mod common;
 
 use std::sync::Arc;
 
-use common::{agent_config, FixedExitRunner};
+use common::{agent_config, std_fds, FixedExitRunner};
 use fabric_stub_exec::{
-    decode_handoff_reply, encode_handoff, frame, frame_payload_len, PeerCred, StubHandoffReply,
-    StubHandoffRequest, FRAME_HEADER_LEN, MAX_FRAME_LEN,
+    decode_handoff_reply, encode_handoff, frame, frame_payload_len, DroppedCaps, PeerCred,
+    StdFdKind, StubHandoffReply, StubHandoffRequest, FRAME_HEADER_LEN, MAX_FRAME_LEN,
 };
 use remexec::StubAgent;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -29,14 +29,17 @@ fn request(claimed_pid: u32, execfd: i32, cloexec: bool) -> StubHandoffRequest {
         cwd: "/".into(),
         umask: 0o022,
         sigprocmask: 0,
-        dropped_caps: 0,
+        dropped_caps: DroppedCaps::default(),
         tcgetpgrp: -1,
         groups: vec![],
-        std_fds: vec![],
+        std_fds: std_fds([StdFdKind::DevNull; 3]),
         traceparent: None,
         tracestate: None,
         baggage: vec![],
         binary_blake3: vec![0x11; 32],
+        ignored_signals: 0,
+        rlimits: vec![],
+        page_size: 4096,
     }
 }
 
