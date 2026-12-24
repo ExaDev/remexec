@@ -38,7 +38,7 @@ jobs:
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="sudo env PATH=$PATH HOME=$HOME CARGO=$(rustup which cargo)"
           cargo test --test gate_m12_binfmt_live --test session_baseline_live -- --ignored
 
-  # The exec hook changes the kernel itself, so its tests run in a virtual machine that boots the patched kernel.
+  # The exec hook changes the kernel itself, and the barrier needs a FUSE of Linux 6.16, so their tests run in a virtual machine that boots the patched kernel.
   guest-kernel:
     runs-on: ubuntu-latest
     env:
@@ -70,12 +70,12 @@ jobs:
           scripts/config --enable 64BIT --enable WERROR --enable SMP --enable PCI --enable ACPI --enable PRINTK --enable BUG --enable MULTIUSER \
             --enable TTY --enable SERIAL_8250 --enable SERIAL_8250_CONSOLE --enable BLK_DEV_INITRD \
             --enable BINFMT_ELF --enable BINFMT_SCRIPT --enable EXEC_INTERCEPT \
-            --enable PROC_FS --enable SYSFS --enable DEBUG_FS --enable DEVTMPFS --enable SHMEM --enable TMPFS --enable TMPFS_XATTR \
+            --enable PROC_FS --enable SYSFS --enable DEBUG_FS --enable DEVTMPFS --enable SHMEM --enable TMPFS --enable TMPFS_XATTR --enable FUSE_FS \
             --enable NET --enable UNIX --enable NAMESPACES --enable NET_NS --enable USER_NS --enable SECCOMP --enable SECCOMP_FILTER \
             --enable FUTEX --enable EPOLL --enable EVENTFD --enable SIGNALFD --enable TIMERFD --enable POSIX_TIMERS --enable FILE_LOCKING \
             --disable SLUB_TINY --enable DEBUG_KERNEL --enable KASAN --enable PROVE_LOCKING --enable DEBUG_ATOMIC_SLEEP --enable DEBUG_KMEMLEAK --set-val FRAME_WARN 2048
           make olddefconfig
-          for option in ACPI EXEC_INTERCEPT TMPFS_XATTR USER_NS NET_NS SECCOMP_FILTER KASAN PROVE_LOCKING DEBUG_KMEMLEAK; do
+          for option in ACPI EXEC_INTERCEPT FUSE_FS TMPFS_XATTR USER_NS NET_NS SECCOMP_FILTER KASAN PROVE_LOCKING DEBUG_KMEMLEAK; do
             grep --line-regexp "CONFIG_${option}=y" .config
           done
           make --jobs "$(nproc)" W=1 fs/exec_intercept.o
@@ -89,8 +89,10 @@ jobs:
           cp "target/$TARGET/debug/examples/exec_probe" "$RUNNER_TEMP/root/live/probe"
           cp /bin/busybox "$RUNNER_TEMP/root/bin/busybox"
           cp /bin/busybox "$RUNNER_TEMP/root/live/busybox"
-          cargo test --no-run --target "$TARGET" --test exec_intercept_live --message-format json > messages.json
-          cp "$(jq --raw-output 'select(.reason == "compiler-artifact" and .target.name == "exec_intercept_live") | .executable' messages.json)" "$RUNNER_TEMP/root/live/tests"
+          for test in exec_intercept_live epoch_barrier_live; do
+            cargo test --no-run --target "$TARGET" --test "$test" --message-format json > messages.json
+            cp "$(jq --raw-output --arg test "$test" 'select(.reason == "compiler-artifact" and .target.name == $test) | .executable' messages.json)" "$RUNNER_TEMP/root/live/$test"
+          done
       - name: Run the tests on the patched kernel
         run: |
           cat > root/init <<'INIT'
@@ -103,8 +105,10 @@ jobs:
           mount -t devtmpfs devtmpfs /dev
           uname -a
           echo "processors: $(nproc)"
-          /live/tests --ignored --nocapture
-          echo "exit status of the tests: $?"
+          for test in exec_intercept_live epoch_barrier_live; do
+            /live/$test --ignored --nocapture
+            echo "exit status of $test: $?"
+          done
           # The scan skips allocations that are younger than five seconds.
           sleep 6
           echo scan > /sys/kernel/debug/kmemleak
@@ -119,7 +123,9 @@ jobs:
             -kernel linux/arch/x86/boot/bzImage -initrd initramfs -append 'console=ttyS0 loglevel=5 panic=-1' | tee console.log
           tr --delete '\r' < console.log > guest.log
           grep --line-regexp 'processors: 2' guest.log
-          grep --line-regexp 'exit status of the tests: 0' guest.log
-          grep --extended-regexp '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' guest.log
+          for test in exec_intercept_live epoch_barrier_live; do
+            grep --line-regexp "exit status of $test: 0" guest.log
+          done
+          test "$(grep --extended-regexp --count '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored' guest.log)" = 2
           ! grep --extended-regexp 'WARNING:|BUG:|Oops|KASAN|unreferenced object' guest.log
         working-directory: ${{ runner.temp }}
