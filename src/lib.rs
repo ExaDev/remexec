@@ -12,6 +12,7 @@
 pub mod agent;
 pub mod binfmt;
 pub mod bprm;
+pub mod fleet;
 pub mod memoize;
 pub mod pipefs;
 #[cfg(target_os = "linux")]
