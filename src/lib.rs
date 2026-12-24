@@ -5,7 +5,7 @@
 //! - Minimal guest `fs/exec.c` `bprm` hook + stock `BINFMT_MISC` (`F`/`O`/`P`) & wrapper shells
 //! - `#![no_std]` `/run/fabric/stub-exec` handoff (`SO_PEERCRED`, `FD_CLOEXEC`, `traceparent`)
 //! - Async `bpf_iter` `i_pipe` + `f_ref == 1` + `kcmp` `pipefs` cut-through upgrade
-//! - 2-level `(arch, cpu_isa_profile)` `memoize = hermetic` caching with clean-exit `COSE_Sign1` receipts
+//! - 2-level `memoize = hermetic` caching with clean-exit `COSE_Sign1` receipts
 //! - Depth-1 dispatching over `fabric_traits::RemoteRunner`
 
 pub mod agent;
@@ -21,8 +21,13 @@ use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
 use ed25519_dalek::{SigningKey, VerifyingKey};
+use fabric_schema::exec::{
+    DroppedCapabilities, HermeticMemoizeKey, MemoizeEntry, MemoizeTarget, ResourceLimit,
+    SelfSyscallState, SignalState, StdioMode,
+};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, RemoteRunner};
 
 pub use agent::{StubAgent, StubAgentConfig};
@@ -31,8 +36,8 @@ pub use bprm::{
     BinfmtMiscSpec, BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision, ELF_MAGIC,
 };
 pub use fabric_stub_exec::{
-    decode_handoff_request, encode_handoff, PeerCred, StdFdStat, StubHandoffReply,
-    StubHandoffRequest,
+    decode_handoff_request, encode_handoff, DroppedCaps, PeerCred, RlimitStat, StdFdKind,
+    StdFdStat, StubHandoffReply, StubHandoffRequest,
 };
 pub use memoize::{CachedExecution, HermeticMemoizeCache, HermeticReceiptPayload};
 pub use pipefs::{
@@ -42,6 +47,96 @@ pub use pipefs::{
 /// Crate revision aligned with Milestone M12 (B6 live stub-exec, handoff agent, `BINFMT_MISC`
 /// registration and `/proc` pipe inspection).
 pub const CONTRACT_REVISION: &str = "m12-remexec-b6";
+
+/// Properties of the guest that enter the Level-1 memoize key and that a handoff does not carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuestProfile {
+    pub arch: String,
+    pub cpu_isa: String,
+    pub cpu_abi_profile: String,
+    pub runtime_id: RuntimeId,
+    pub artifact_root: Digest32,
+}
+
+/// Self-syscall state a handoff reports, in the form the remote side restores.
+fn process_state(handoff: &StubHandoffRequest) -> FabricResult<SelfSyscallState> {
+    let stdio = |fd: i32| {
+        let stat = handoff.std_fds.iter().find(|stat| stat.fd == fd);
+        let stat = stat.ok_or_else(|| {
+            FabricError::InvalidState(format!("handoff does not describe descriptor {fd}"))
+        })?;
+        Ok::<_, FabricError>(match stat.kind {
+            StdFdKind::Closed => StdioMode::Closed,
+            StdFdKind::DevNull => StdioMode::DevNull,
+            StdFdKind::RegularFile { content_blake3 } => StdioMode::RegularFile {
+                content: content_blake3.map(Digest32),
+            },
+            StdFdKind::Pipe => StdioMode::Pipe,
+            StdFdKind::Tty { rows, cols } => StdioMode::Tty { rows, cols },
+            StdFdKind::Other => StdioMode::Other,
+        })
+    };
+    Ok(SelfSyscallState {
+        umask: handoff.umask,
+        groups: handoff.groups.clone(),
+        signals: SignalState {
+            blocked: handoff.sigprocmask,
+            ignored: handoff.ignored_signals,
+        },
+        rlimits: handoff
+            .rlimits
+            .iter()
+            .map(|limit| ResourceLimit {
+                resource: limit.resource,
+                soft: limit.soft,
+                hard: limit.hard,
+            })
+            .collect(),
+        dropped_caps: DroppedCapabilities {
+            bounding: handoff.dropped_caps.bounding,
+            inheritable: handoff.dropped_caps.inheritable,
+            ambient: handoff.dropped_caps.ambient,
+        },
+        foreground_pgid: (handoff.tcgetpgrp >= 0).then_some(handoff.tcgetpgrp),
+        stdin: stdio(0)?,
+        stdout: stdio(1)?,
+        stderr: stdio(2)?,
+    })
+}
+
+/// Execution request for `handoff`, and its Level-1 key unless its standard streams rule out memoization.
+fn exec_request(
+    handoff: &StubHandoffRequest,
+    guest: &GuestProfile,
+) -> FabricResult<(ExecSpec, Option<HermeticMemoizeKey>)> {
+    let binary_hash = <[u8; 32]>::try_from(handoff.binary_blake3.as_slice())
+        .map_err(|_| FabricError::InvalidState("binary_blake3 must be 32 bytes".into()))?;
+    let trace = handoff
+        .traceparent
+        .as_deref()
+        .and_then(|tp| fabric_schema::otel::W3cTraceContext::from_traceparent(tp).ok());
+    let spec = ExecSpec {
+        argv: handoff.argv.clone(),
+        env: handoff.env.clone(),
+        cwd: handoff.cwd.clone(),
+        uid: handoff.peer_cred.uid,
+        gid: handoff.peer_cred.gid,
+        pty: handoff.tcgetpgrp >= 0,
+        memoize_hermetic: false,
+        trace,
+        state: process_state(handoff)?,
+    };
+    let key = spec.memoize_key(MemoizeTarget {
+        arch: guest.arch.clone(),
+        cpu_isa: guest.cpu_isa.clone(),
+        cpu_abi_profile: guest.cpu_abi_profile.clone(),
+        guest_page_size: handoff.page_size,
+        runtime_id: guest.runtime_id.clone(),
+        artifact_root: guest.artifact_root,
+        binary_hash: Digest32(binary_hash),
+    });
+    Ok((spec, key))
+}
 
 /// Result of dispatching a depth-1 intercepted process through `remexec`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,9 +172,7 @@ impl<R: RemoteRunner> RemexecDispatcher<R> {
         session_id: [u8; 16],
         ctx: &BprmExecContext,
         handoff: &StubHandoffRequest,
-        arch: &str,
-        cpu_isa_profile: &str,
-        binary_digest: Digest32,
+        guest: &GuestProfile,
         input_tree_root: Digest32,
         verifying_key: &VerifyingKey,
         memoize_hermetic: bool,
@@ -105,43 +198,30 @@ impl<R: RemoteRunner> RemexecDispatcher<R> {
             }
         }
 
-        let cache_key = HermeticMemoizeCache::compute_input_digest(
-            binary_digest,
-            &handoff.argv,
-            &handoff.env,
-            input_tree_root,
-        );
-
-        if memoize_hermetic {
-            if let Ok(cache) = self.memo_cache.lock() {
-                if let Some(hit) = cache.lookup(arch, cpu_isa_profile, cache_key, verifying_key) {
+        let (mut spec, key) = exec_request(handoff, guest)?;
+        if let Some(key) = key.filter(|_| memoize_hermetic) {
+            {
+                let cache = self
+                    .memo_cache
+                    .lock()
+                    .map_err(|_| FabricError::InvalidState("memoize cache poisoned".into()))?;
+                if let Some(hit) = cache.lookup(&key, input_tree_root, verifying_key)? {
                     return Ok(DispatchOutcome::HermeticCacheHit {
                         output_cas_root: hit.output_cas_root,
                     });
                 }
             }
-            if let Some(remote_hit) = self.runner.lookup_hermetic_memoize(cache_key).await? {
+            let recorded = self.runner.lookup_hermetic_memoize(&key).await?;
+            if let Some(hit) = recorded
+                .iter()
+                .find(|entry| entry.observed_input_root == input_tree_root)
+            {
                 return Ok(DispatchOutcome::HermeticCacheHit {
-                    output_cas_root: remote_hit,
+                    output_cas_root: hit.output_root,
                 });
             }
+            spec.memoize_hermetic = true;
         }
-
-        let trace = handoff
-            .traceparent
-            .as_deref()
-            .and_then(|tp| fabric_schema::otel::W3cTraceContext::from_traceparent(tp).ok());
-
-        let spec = ExecSpec {
-            argv: handoff.argv.clone(),
-            env: handoff.env.clone(),
-            cwd: handoff.cwd.clone(),
-            uid: handoff.peer_cred.uid,
-            gid: handoff.peer_cred.gid,
-            pty: handoff.tcgetpgrp >= 0,
-            memoize_hermetic,
-            trace,
-        };
         let handle = self.runner.spawn(session_id, spec).await?;
         Ok(DispatchOutcome::DispatchedRemote { handle })
     }
@@ -171,36 +251,30 @@ impl<R: RemoteRunner> RemexecDispatcher<R> {
         Ok(decision)
     }
 
-    /// Finalize exit code, forwarding clean hermetic output to `HermeticMemoizeCache`.
+    /// Record the output of a finished `handoff`, and return whether it can be replayed. A non-zero exit and standard streams that rule out memoization are not recorded.
     #[allow(clippy::too_many_arguments)]
     pub fn record_completion(
         &self,
-        arch: &str,
-        cpu_isa_profile: &str,
-        binary_digest: Digest32,
-        argv: &[String],
-        env: &[(String, String)],
+        handoff: &StubHandoffRequest,
+        guest: &GuestProfile,
         input_tree_root: Digest32,
         output_cas_root: Digest32,
         exit_code: i32,
         signing_key: &SigningKey,
         signer_id: HostId,
     ) -> FabricResult<bool> {
-        let cache_key =
-            HermeticMemoizeCache::compute_input_digest(binary_digest, argv, env, input_tree_root);
+        let (_, Some(key)) = exec_request(handoff, guest)? else {
+            return Ok(false);
+        };
+        let entry = MemoizeEntry {
+            observed_input_root: input_tree_root,
+            output_root: output_cas_root,
+        };
         let mut cache = self
             .memo_cache
             .lock()
             .map_err(|_| FabricError::InvalidState("memoize cache poisoned".into()))?;
-        let stored = cache.record_clean_exit(
-            arch,
-            cpu_isa_profile,
-            cache_key,
-            output_cas_root,
-            exit_code,
-            signing_key,
-            signer_id,
-        )?;
+        let stored = cache.record_clean_exit(&key, entry, exit_code, signing_key, signer_id)?;
         Ok(stored.is_some())
     }
 }
@@ -212,7 +286,7 @@ type SimProcState = (ExecSpec, i32, bool, Option<(u16, u16)>, Vec<i32>);
 pub struct LocalSimulatedRemoteRunner {
     remote_host: HostId,
     procs: Mutex<BTreeMap<[u8; 16], SimProcState>>,
-    memo_roots: Mutex<BTreeMap<Digest32, Digest32>>,
+    memo_entries: Mutex<BTreeMap<Digest32, Vec<MemoizeEntry>>>,
     next_id: Mutex<u64>,
 }
 
@@ -221,15 +295,18 @@ impl LocalSimulatedRemoteRunner {
         Self {
             remote_host,
             procs: Mutex::new(BTreeMap::new()),
-            memo_roots: Mutex::new(BTreeMap::new()),
+            memo_entries: Mutex::new(BTreeMap::new()),
             next_id: Mutex::new(1),
         }
     }
 
-    pub fn seed_memoize(&self, key: Digest32, root: Digest32) {
-        if let Ok(mut m) = self.memo_roots.lock() {
-            m.insert(key, root);
-        }
+    pub fn seed_memoize(&self, key: &HermeticMemoizeKey, entry: MemoizeEntry) -> FabricResult<()> {
+        let mut entries = self
+            .memo_entries
+            .lock()
+            .map_err(|_| FabricError::InvalidState("memo lock poisoned".into()))?;
+        entries.entry(key.digest()?).or_default().push(entry);
+        Ok(())
     }
 }
 
@@ -311,11 +388,14 @@ impl RemoteRunner for LocalSimulatedRemoteRunner {
         Ok(true)
     }
 
-    async fn lookup_hermetic_memoize(&self, cache_key: Digest32) -> FabricResult<Option<Digest32>> {
-        let m = self
-            .memo_roots
+    async fn lookup_hermetic_memoize(
+        &self,
+        key: &HermeticMemoizeKey,
+    ) -> FabricResult<Vec<MemoizeEntry>> {
+        let entries = self
+            .memo_entries
             .lock()
             .map_err(|_| FabricError::InvalidState("memo lock poisoned".into()))?;
-        Ok(m.get(&cache_key).copied())
+        Ok(entries.get(&key.digest()?).cloned().unwrap_or_default())
     }
 }

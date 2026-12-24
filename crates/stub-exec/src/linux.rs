@@ -3,29 +3,55 @@
 //! original binary through its `execfd`.
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, ExitCode};
 
 use fabric_stub_exec::{
-    decode_handoff_reply, encode_handoff, frame, frame_payload_len, PeerCred, StdFdStat,
-    StubHandoffReply, StubHandoffRequest, FRAME_HEADER_LEN,
+    decode_handoff_reply, encode_handoff, frame, frame_payload_len, DroppedCaps, PeerCred,
+    RlimitStat, StdFdKind, StdFdStat, StubHandoffReply, StubHandoffRequest, FRAME_HEADER_LEN,
 };
-use rustix::fs::{fstat, Mode};
-use rustix::process::{getgid, getgroups, getpid, getuid, umask};
+use rustix::fs::{fstat, major, minor, Mode};
+use rustix::process::{getgid, getgroups, getpid, getrlimit, getuid, umask, Resource};
 use rustix::stdio::{stderr, stdin, stdout};
-use rustix::termios::{isatty, tcgetpgrp};
+use rustix::termios::{isatty, tcgetpgrp, tcgetwinsize};
 
 use crate::rawfd;
 
 const DEFAULT_AGENT_SOCKET: &str = "/run/fabric/stub-exec.sock";
 const AT_EXECFD: u64 = 2;
+const AT_PAGESZ: u64 = 6;
+const O_ACCMODE: u32 = 0o3;
+const O_WRONLY: u32 = 0o1;
 const O_APPEND: u32 = 0o2000;
 const O_CLOEXEC: u32 = 0o2_000_000;
 const S_IFMT: u32 = 0o170_000;
 const S_IFIFO: u32 = 0o010_000;
+const S_IFCHR: u32 = 0o020_000;
+const S_IFREG: u32 = 0o100_000;
+/// Device number of `/dev/null`.
+const DEV_NULL: (u32, u32) = (1, 3);
+const SIGPIPE: u32 = 13;
+const RESOURCES: [Resource; 16] = [
+    Resource::Cpu,
+    Resource::Fsize,
+    Resource::Data,
+    Resource::Stack,
+    Resource::Core,
+    Resource::Rss,
+    Resource::Nproc,
+    Resource::Nofile,
+    Resource::Memlock,
+    Resource::As,
+    Resource::Locks,
+    Resource::Sigpending,
+    Resource::Msgqueue,
+    Resource::Nice,
+    Resource::Rtprio,
+    Resource::Rttime,
+];
 
 /// The binary being exec'd and the descriptor that holds it open.
 struct Target {
@@ -75,7 +101,9 @@ fn resolve_target() -> Result<Target, String> {
             argv: args[2..].to_vec(),
         });
     }
-    let execfd = auxv_execfd()?;
+    let execfd = auxv_entry(AT_EXECFD)?
+        .ok_or("no AT_EXECFD: not started through BINFMT_MISC with the O flag, use --direct")?;
+    let execfd = i32::try_from(execfd).map_err(|_| "AT_EXECFD out of range")?;
     rawfd::set_cloexec(execfd).map_err(|e| format!("FD_CLOEXEC on execfd {execfd}: {e}"))?;
     // With `BINFMT_MISC` flag `P` (preserve-argv[0]), the kernel invokes the interpreter as
     // `[interpreter, filename, orig_argv0, orig_argv1, ...]`, so skip both `args[0]` and the
@@ -87,26 +115,30 @@ fn resolve_target() -> Result<Target, String> {
     })
 }
 
-fn auxv_execfd() -> Result<i32, String> {
+fn auxv_entry(wanted: u64) -> Result<Option<u64>, String> {
     let raw = std::fs::read("/proc/self/auxv").map_err(|e| format!("read auxv: {e}"))?;
     for entry in raw.as_chunks::<16>().0 {
         let key = u64::from_ne_bytes(entry[..8].try_into().map_err(|_| "auxv entry")?);
         let value = u64::from_ne_bytes(entry[8..].try_into().map_err(|_| "auxv entry")?);
-        if key == AT_EXECFD {
-            return i32::try_from(value).map_err(|_| "AT_EXECFD out of range".to_string());
+        if key == wanted {
+            return Ok(Some(value));
         }
     }
-    Err("no AT_EXECFD: not started through BINFMT_MISC with the O flag, use --direct".into())
+    Ok(None)
+}
+
+fn fdinfo_field(fd: i32, field: &str) -> Result<String, String> {
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
+        .map_err(|e| format!("fdinfo {fd}: {e}"))?;
+    info.lines()
+        .find_map(|l| l.strip_prefix(field).and_then(|r| r.strip_prefix(':')))
+        .map(|v| v.trim().to_string())
+        .ok_or_else(|| format!("fdinfo {fd} has no {field}"))
 }
 
 fn fdinfo_flags(fd: i32) -> Result<u32, String> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}"))
-        .map_err(|e| format!("fdinfo {fd}: {e}"))?;
-    let flags = info
-        .lines()
-        .find_map(|l| l.strip_prefix("flags:"))
-        .ok_or_else(|| format!("fdinfo {fd} has no flags"))?;
-    u32::from_str_radix(flags.trim(), 8).map_err(|e| format!("fdinfo {fd} flags: {e}"))
+    u32::from_str_radix(&fdinfo_field(fd, "flags")?, 8)
+        .map_err(|e| format!("fdinfo {fd} flags: {e}"))
 }
 
 fn status_field(field: &str) -> Result<String, String> {
@@ -122,23 +154,80 @@ fn status_field(field: &str) -> Result<String, String> {
 fn std_fd_stat(fd: i32, borrowed: rustix::fd::BorrowedFd<'_>) -> Result<StdFdStat, String> {
     let stat = fstat(borrowed).map_err(|e| format!("fstat {fd}: {e}"))?;
     let mode: u32 = stat.st_mode;
+    let flags = fdinfo_flags(fd)?;
+    let kind = match mode & S_IFMT {
+        S_IFIFO => StdFdKind::Pipe,
+        S_IFREG => StdFdKind::RegularFile {
+            content_blake3: if fd == 0 && flags & O_ACCMODE != O_WRONLY {
+                Some(hash_remaining(fd)?)
+            } else {
+                None
+            },
+        },
+        S_IFCHR if (major(stat.st_rdev), minor(stat.st_rdev)) == DEV_NULL => StdFdKind::DevNull,
+        S_IFCHR if isatty(borrowed) => {
+            let size = tcgetwinsize(borrowed).map_err(|e| format!("winsize {fd}: {e}"))?;
+            StdFdKind::Tty {
+                rows: size.ws_row,
+                cols: size.ws_col,
+            }
+        }
+        _ => StdFdKind::Other,
+    };
     Ok(StdFdStat {
         fd,
         mode,
-        is_pipe_or_tty: mode & S_IFMT == S_IFIFO || isatty(borrowed),
-        o_append: fdinfo_flags(fd)? & O_APPEND != 0,
+        kind,
+        o_append: flags & O_APPEND != 0,
     })
 }
 
-fn dropped_caps() -> Result<u64, String> {
-    let bounding = u64::from_str_radix(&status_field("CapBnd")?, 16).map_err(|e| e.to_string())?;
+/// Hash what a reader of `fd` would still get. The file is opened again, so the shared offset does not move.
+fn hash_remaining(fd: i32) -> Result<[u8; 32], String> {
+    let offset = fdinfo_field(fd, "pos")?
+        .parse::<u64>()
+        .map_err(|e| format!("fdinfo {fd} pos: {e}"))?;
+    let mut file =
+        File::open(format!("/proc/self/fd/{fd}")).map_err(|e| format!("reopen fd {fd}: {e}"))?;
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek fd {fd}: {e}"))?;
+    let mut hasher = blake3::Hasher::new();
+    hasher
+        .update_reader(&mut file)
+        .map_err(|e| format!("hash fd {fd}: {e}"))?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+fn status_mask(field: &str) -> Result<u64, String> {
+    u64::from_str_radix(&status_field(field)?, 16).map_err(|e| format!("status {field}: {e}"))
+}
+
+fn rlimits() -> Vec<RlimitStat> {
+    RESOURCES
+        .into_iter()
+        .map(|resource| {
+            let limit = getrlimit(resource);
+            RlimitStat {
+                resource: resource as u32,
+                soft: limit.current.unwrap_or(u64::MAX),
+                hard: limit.maximum.unwrap_or(u64::MAX),
+            }
+        })
+        .collect()
+}
+
+fn dropped_caps() -> Result<DroppedCaps, String> {
     let last = std::fs::read_to_string("/proc/sys/kernel/cap_last_cap")
         .map_err(|e| format!("cap_last_cap: {e}"))?
         .trim()
         .parse::<u32>()
         .map_err(|e| e.to_string())?;
     let all = 1u64.checked_shl(last + 1).map_or(u64::MAX, |v| v - 1);
-    Ok(!bounding & all)
+    Ok(DroppedCaps {
+        bounding: !status_mask("CapBnd")? & all,
+        inheritable: !status_mask("CapInh")? & all,
+        ambient: !status_mask("CapAmb")? & all,
+    })
 }
 
 fn hash_execfd(execfd: i32) -> Result<Vec<u8>, String> {
@@ -167,8 +256,7 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
     // `umask(2)` can only be read by setting it, so restore it straight away.
     let mask = umask(Mode::empty());
     umask(mask);
-    let sigprocmask =
-        u64::from_str_radix(&status_field("SigBlk")?, 16).map_err(|e| e.to_string())?;
+    let page_size = auxv_entry(AT_PAGESZ)?.ok_or("no AT_PAGESZ")?;
     Ok(StubHandoffRequest {
         peer_cred: PeerCred {
             pid: u32::try_from(getpid().as_raw_nonzero().get()).map_err(|e| e.to_string())?,
@@ -192,7 +280,7 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
             .to_string_lossy()
             .into_owned(),
         umask: mask.bits(),
-        sigprocmask,
+        sigprocmask: status_mask("SigBlk")?,
         dropped_caps: dropped_caps()?,
         tcgetpgrp: tcgetpgrp(stdin()).map_or(-1, |p| p.as_raw_nonzero().get()),
         groups: getgroups()
@@ -209,6 +297,9 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
         tracestate: std::env::var("TRACESTATE").ok(),
         baggage: baggage_from_env(),
         binary_blake3: hash_execfd(target.execfd)?,
+        ignored_signals: status_mask("SigIgn")? & !(1 << (SIGPIPE - 1)),
+        rlimits: rlimits(),
+        page_size: u32::try_from(page_size).map_err(|e| e.to_string())?,
     })
 }
 

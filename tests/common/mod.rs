@@ -3,10 +3,12 @@
 
 use async_trait::async_trait;
 use ed25519_dalek::SigningKey;
+use fabric_schema::exec::{HermeticMemoizeKey, MemoizeEntry};
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricResult, RemoteRunner};
-use remexec::StubAgentConfig;
+use remexec::{GuestProfile, StdFdKind, StdFdStat, StubAgentConfig};
 
 /// A runner whose every remote process exits with a fixed code.
 pub struct FixedExitRunner(pub i32);
@@ -32,15 +34,40 @@ impl RemoteRunner for FixedExitRunner {
     async fn upgrade_pipefs_cutthrough(&self, _exec_id: [u8; 16], _pid: u32) -> FabricResult<bool> {
         Ok(true)
     }
-    async fn lookup_hermetic_memoize(&self, _key: Digest32) -> FabricResult<Option<Digest32>> {
-        Ok(None)
+    async fn lookup_hermetic_memoize(
+        &self,
+        _key: &HermeticMemoizeKey,
+    ) -> FabricResult<Vec<MemoizeEntry>> {
+        Ok(Vec::new())
     }
+}
+
+pub fn guest_profile() -> GuestProfile {
+    GuestProfile {
+        arch: "aarch64".into(),
+        cpu_isa: "generic".into(),
+        cpu_abi_profile: "sysv".into(),
+        runtime_id: RuntimeId::new(RuntimeId::CORE_KVM).expect("core.kvm"),
+        artifact_root: Digest32([0x0a; 32]),
+    }
+}
+
+/// Descriptors 0, 1 and 2 connected to the given kinds.
+pub fn std_fds(kinds: [StdFdKind; 3]) -> Vec<StdFdStat> {
+    (0..)
+        .zip(kinds)
+        .map(|(fd, kind)| StdFdStat {
+            fd,
+            mode: 0,
+            kind,
+            o_append: false,
+        })
+        .collect()
 }
 
 pub fn agent_config() -> StubAgentConfig {
     StubAgentConfig {
-        arch: "aarch64".into(),
-        cpu_isa_profile: "generic".into(),
+        guest: guest_profile(),
         verifying_key: SigningKey::from_bytes(&[3u8; 32]).verifying_key(),
         memoize_hermetic: false,
         input_tree_root: Digest32([0; 32]),

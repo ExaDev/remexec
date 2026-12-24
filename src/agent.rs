@@ -19,13 +19,12 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{unix::UCred, UnixListener, UnixStream};
 
 use crate::bprm::BprmExecContext;
-use crate::{DispatchOutcome, RemexecDispatcher};
+use crate::{DispatchOutcome, GuestProfile, RemexecDispatcher};
 
 /// Static policy of one agent.
 #[derive(Debug, Clone)]
 pub struct StubAgentConfig {
-    pub arch: String,
-    pub cpu_isa_profile: String,
+    pub guest: GuestProfile,
     pub verifying_key: VerifyingKey,
     pub memoize_hermetic: bool,
     pub input_tree_root: Digest32,
@@ -151,9 +150,6 @@ impl<R: RemoteRunner + 'static> StubAgent<R> {
         if let Err(e) = verify_peer(cred, &req) {
             return reject(e);
         }
-        let Ok(binary_digest) = <[u8; 32]>::try_from(req.binary_blake3.as_slice()) else {
-            return reject("binary_blake3 must be 32 bytes");
-        };
         let ctx = match exec_context(&req) {
             Ok(ctx) => ctx,
             Err(e) => return reject(format!("bprm context of pid {}: {e}", req.peer_cred.pid)),
@@ -164,9 +160,7 @@ impl<R: RemoteRunner + 'static> StubAgent<R> {
                 self.config.session_id,
                 &ctx,
                 &req,
-                &self.config.arch,
-                &self.config.cpu_isa_profile,
-                Digest32(binary_digest),
+                &self.config.guest,
                 self.config.input_tree_root,
                 &self.config.verifying_key,
                 self.config.memoize_hermetic,
