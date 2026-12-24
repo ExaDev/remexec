@@ -1,11 +1,16 @@
 #![no_std]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 //! Pure-Rust `#![no_std]` `/run/fabric/stub-exec` binary protocol:
 //! - Carries `SO_PEERCRED`, `execfd` + `FD_CLOEXEC` assertion, self-syscall state
 //!   (`umask`, `sigprocmask`, ignored signals, dropped capabilities, `tcgetpgrp`, `getrlimit`,
 //!   `getgroups`, `cwd`, `fstat(0/1/2)`), and W3C `traceparent`/`tracestate`/`baggage`.
 
 extern crate alloc;
+#[cfg(all(feature = "std", target_os = "linux"))]
+extern crate std;
+
+#[cfg(all(feature = "std", target_os = "linux"))]
+pub mod intercept;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -127,7 +132,7 @@ pub struct StubHandoffRequest {
     #[n(16)]
     #[cbor(with = "minicbor::bytes")]
     pub binary_blake3: Vec<u8>,
-    /// Signals ignored by the caller, bit `n - 1` for signal `n`; the dispositions that survive `execve`. `SIGPIPE` is never set: the Rust runtime ignores it before `main`, which hides what the caller chose.
+    /// Signals ignored by the caller, bit `n - 1` for signal `n`; the dispositions that survive `execve`.
     #[n(17)]
     pub ignored_signals: u64,
     #[n(18)]
@@ -172,6 +177,28 @@ pub fn decode_handoff_request(bytes: &[u8]) -> Result<StubHandoffRequest, &'stat
 /// Decode a `StubHandoffReply`.
 pub fn decode_handoff_reply(bytes: &[u8]) -> Result<StubHandoffReply, &'static str> {
     minicbor::decode(bytes).map_err(|_| "malformed StubHandoffReply CBOR")
+}
+
+/// The three exec flags that the guest kernel keeps for each task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InterceptFlags {
+    /// The next exec of this task may be redirected.
+    pub intercept_armed: bool,
+    /// The next exec of this task runs locally, and the flag is cleared by it.
+    pub skip_next_exec: bool,
+    /// The task runs the stub in place of the binary that it asked for.
+    pub in_stub: bool,
+}
+
+impl InterceptFlags {
+    /// Flags of a task that this one creates (`fork()`, `vfork()`, `posix_spawn()`).
+    pub const fn after_copy_process(self) -> Self {
+        Self {
+            intercept_armed: self.intercept_armed,
+            skip_next_exec: false,
+            in_stub: false,
+        }
+    }
 }
 
 /// Largest accepted frame payload; bounds what a peer can make the receiver allocate.

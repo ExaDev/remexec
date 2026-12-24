@@ -8,21 +8,26 @@ description = "Static /run/fabric/stub-exec handoff binary and no-std CBOR wire 
 
 [features]
 default = ["std"]
-std = ["dep:blake3", "dep:rustix"]
+std = ["dep:blake3", "dep:libc", "dep:nix", "dep:rustix"]
 
 [dependencies]
 minicbor = { version = "=2.3.1", default-features = false, features = ["alloc", "derive"] }
 blake3 = { version = "1.5", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+libc = { version = "0.2", optional = true }
+nix = { version = "0.32.0", features = ["fs", "process"], optional = true }
 rustix = { version = "1", optional = true, features = ["fs", "net", "process", "stdio", "termios", "thread"] }
 
 [lints.rust]
-# The library crate carries `#![forbid(unsafe_code)]`; only the binary's `rawfd` module opts in
-# (one audited `BorrowedFd::borrow_raw` for the kernel-supplied `AT_EXECFD`).
+# Only `intercept`, `rawfd` and the `exec_probe` example opt in.
 unsafe_code = "deny"
 
 [[bin]]
 name = "fabric-stub-exec"
 path = "src/main.rs"
+required-features = ["std"]
+
+[[example]]
+name = "exec_probe"
 required-features = ["std"]
