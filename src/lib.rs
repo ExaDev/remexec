@@ -18,6 +18,7 @@ pub mod memoize;
 pub mod peer;
 pub mod pipefs;
 pub mod placement;
+pub mod pool;
 #[cfg(target_os = "linux")]
 pub mod procfs;
 
