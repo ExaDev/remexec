@@ -53,6 +53,7 @@ fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
             hard: u64::MAX,
         }],
         page_size: 4096,
+        securebits: 0,
     }
 }
 

@@ -76,5 +76,6 @@ pub fn agent_config() -> StubAgentConfig {
         memoize_hermetic: false,
         input_tree_root: Digest32([0; 32]),
         session_id: [1; 16],
+        session_pid: std::process::id(),
     }
 }

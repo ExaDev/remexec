@@ -9,6 +9,7 @@ mod common;
 
 use std::io::{Read, Seek, SeekFrom};
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -203,13 +204,44 @@ async fn gate_m12_wrapper_shell_and_unreachable_agent_run_the_original_binary_lo
     assert!(String::from_utf8_lossy(&out.stderr).contains("agent unavailable"));
 }
 
+fn own_context(executable: &std::fs::File) -> BprmExecContext {
+    let pid = std::process::id();
+    BprmExecContext::from_procfs(pid, executable.as_raw_fd(), pid, "/usr/bin/rustc")
+        .expect("procfs context")
+}
+
 #[test]
 fn gate_m12_bprm_context_is_read_from_the_live_process() {
-    let pid = std::process::id();
-    let ctx = BprmExecContext::from_procfs(pid, "/usr/bin/rustc").expect("procfs context");
-    assert!(ctx.multi_threaded, "the test harness runs several threads");
-    assert!(!ctx.ptraced && !ctx.is_suid_or_sgid && !ctx.root_differs);
-    assert_eq!(ctx.binary_name, "/usr/bin/rustc");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("command");
+    std::fs::copy("/bin/true", &path).expect("copy");
+    let executable = std::fs::File::open(&path).expect("open");
+    let plain = own_context(&executable);
+    assert_eq!(
+        plain,
+        BprmExecContext {
+            binary_name: "/usr/bin/rustc".into(),
+            // The test harness runs several threads.
+            multi_threaded: true,
+            ..BprmExecContext::default()
+        }
+    );
+
+    for (mode, expected) in [(0o4755, true), (0o2755, true), (0o2745, false)] {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+        let ctx = own_context(&executable);
+        assert_eq!(ctx.is_suid_or_sgid, expected, "{mode:o}");
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+
+    std::fs::remove_file(&path).expect("unlink");
+    assert_eq!(
+        own_context(&executable),
+        BprmExecContext {
+            executable_unlinked: true,
+            ..plain
+        }
+    );
 }
 
 /// `producer | consumer` with the pipe held only by the two halves.

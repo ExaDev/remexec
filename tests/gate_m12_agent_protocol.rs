@@ -4,6 +4,7 @@
 
 mod common;
 
+use std::os::fd::AsRawFd;
 use std::sync::Arc;
 
 use common::{agent_config, std_fds, FixedExitRunner};
@@ -41,6 +42,7 @@ fn request(claimed_pid: u32, execfd: i32, cloexec: bool) -> StubHandoffRequest {
         ignored_signals: 0,
         rlimits: vec![],
         page_size: 4096,
+        securebits: 0,
     }
 }
 
@@ -65,8 +67,13 @@ async fn gate_m12_agent_verifies_peer_cred_and_returns_the_remote_exit_code() {
     // `/proc`, and this test process is multi-threaded, which the hook must refuse to redirect;
     // the accepting path on Linux is covered with the real single-threaded stub in
     // `gate_m12_stub_live`. Elsewhere there is no `/proc`, so the handoff is dispatched.
+    let binary = std::fs::File::open(std::env::current_exe().expect("exe")).expect("open");
     let mut honest = UnixStream::connect(&socket).await.expect("connect");
-    let reply = exchange(&mut honest, &request(std::process::id(), 5, true)).await;
+    let reply = exchange(
+        &mut honest,
+        &request(std::process::id(), binary.as_raw_fd(), true),
+    )
+    .await;
     if cfg!(target_os = "linux") {
         assert_eq!(
             reply,

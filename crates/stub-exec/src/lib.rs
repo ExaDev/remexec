@@ -135,6 +135,9 @@ pub struct StubHandoffRequest {
     /// `AT_PAGESZ` in the guest.
     #[n(19)]
     pub page_size: u32,
+    /// `prctl(PR_GET_SECUREBITS)`, which `/proc` does not show.
+    #[n(20)]
+    pub securebits: u32,
 }
 
 /// Reply returned to `/run/fabric/stub-exec` indicating remote vs local fallback.
