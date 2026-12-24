@@ -8,6 +8,7 @@
 //! - 2-level `memoize = hermetic` caching with clean-exit `COSE_Sign1` receipts
 //! - Depth-1 dispatching over `fabric_traits::RemoteRunner`
 
+#[cfg(unix)]
 pub mod agent;
 pub mod binfmt;
 pub mod bprm;
@@ -31,6 +32,7 @@ use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, RemoteRunner};
 
+#[cfg(unix)]
 pub use agent::{StubAgent, StubAgentConfig};
 pub use binfmt::{BinfmtError, BinfmtMiscRegistration};
 pub use bprm::{

@@ -26,9 +26,11 @@ tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "rt-multi
 rustix = { version = "1", features = ["fs", "process"] }
 
 [dev-dependencies]
-rustix = { version = "1", features = ["param", "process"] }
 serde_json = "1"
 tempfile = "3"
+
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { version = "1", features = ["param", "process"] }
 
 [lints.rust]
 unsafe_code = "forbid"
