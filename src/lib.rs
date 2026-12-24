@@ -10,6 +10,7 @@
 
 #[cfg(unix)]
 pub mod agent;
+pub mod barrier;
 pub mod binfmt;
 pub mod bprm;
 pub mod fleet;
