@@ -27,6 +27,7 @@ use fabric_schema::exec::{
 };
 use fabric_schema::identity::HostId;
 use fabric_schema::lease::Digest32;
+use fabric_schema::otel::W3cTraceContext;
 use fabric_schema::runtime::RuntimeId;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricError, FabricResult, RemoteRunner};
 
@@ -114,7 +115,12 @@ fn exec_request(
     let trace = handoff
         .traceparent
         .as_deref()
-        .and_then(|tp| fabric_schema::otel::W3cTraceContext::from_traceparent(tp).ok());
+        .and_then(|tp| W3cTraceContext::from_traceparent(tp).ok())
+        .map(|trace| W3cTraceContext {
+            tracestate: handoff.tracestate.clone(),
+            baggage: handoff.baggage.clone(),
+            ..trace
+        });
     let spec = ExecSpec {
         argv: handoff.argv.clone(),
         env: handoff.env.clone(),
