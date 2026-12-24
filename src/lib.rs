@@ -13,7 +13,9 @@ pub mod agent;
 pub mod binfmt;
 pub mod bprm;
 pub mod fleet;
+pub mod gpu;
 pub mod memoize;
+pub mod peer;
 pub mod pipefs;
 pub mod placement;
 #[cfg(target_os = "linux")]
