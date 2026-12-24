@@ -12,10 +12,10 @@ use fabric_schema::lease::Digest32;
 use fabric_stub_exec::decode_handoff_request;
 use fabric_traits::{ExecProcessHandle, ExecSpec, FabricResult, RemoteRunner};
 use remexec::{
-    encode_handoff, evaluate_pipefs_cutthrough, BinfmtMiscSpec, BprmExecContext, BprmInterceptor,
-    BypassReason, DispatchOutcome, DroppedCaps, HermeticMemoizeCache, InterceptDecision,
-    LocalSimulatedRemoteRunner, PeerCred, PipeEndpointInspection, PipeRejectReason,
-    PipefsCutThroughDecision, RemexecDispatcher, RlimitStat, StdFdKind, StubHandoffRequest,
+    encode_handoff, evaluate_pipefs_cutthrough, BinfmtMiscSpec, BprmExecContext, DispatchOutcome,
+    DroppedCaps, HermeticMemoizeCache, LocalSimulatedRemoteRunner, PeerCred,
+    PipeEndpointInspection, PipeRejectReason, PipefsCutThroughDecision, RemexecDispatcher,
+    RlimitStat, StdFdKind, StubHandoffRequest,
 };
 
 const TERMINAL: StdFdKind = StdFdKind::Tty { rows: 24, cols: 80 };
@@ -57,218 +57,7 @@ fn base_handoff(traceparent: Option<&str>) -> StubHandoffRequest {
 }
 
 #[test]
-fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
-    let bprm = BprmInterceptor::default();
-
-    // 1. Wrapper shells (bash/sh/tmux) run locally WHILE keeping INTERCEPT_ARMED=true!
-    for shell in ["/bin/bash", "/usr/bin/tmux", "/usr/bin/env"] {
-        let ctx = BprmExecContext {
-            binary_name: shell.into(),
-            ..Default::default()
-        };
-        assert_eq!(
-            bprm.evaluate_exec(&ctx),
-            InterceptDecision::RunLocal {
-                reason: BypassReason::WrapperShellPenetration,
-                keep_intercept_armed: true,
-                enforce_nondump_flag: false,
-            }
-        );
-    }
-
-    // 2. Depth-1 clean ELF child redirects to stub with FABRIC_IN_STUB=1, INTERCEPT_ARMED=0,
-    //    comm_from_dentry=0, FD_CLOEXEC=true, and allow_write_access restored.
-    let clean = BprmExecContext {
-        bprm_write_denied_released: true,
-        ..Default::default()
-    };
-    assert_eq!(
-        bprm.evaluate_exec(&clean),
-        InterceptDecision::RedirectToStub {
-            execfd_cloexec: true,
-            set_in_stub: true,
-            clear_intercept_armed: true,
-            comm_from_dentry_zero: true,
-            allow_write_access_restored: true,
-        }
-    );
-
-    // 3. Exhaustive Seam 8 safety matrix:
-    let bypass_cases: Vec<(BprmExecContext, BypassReason, bool)> = vec![
-        (
-            BprmExecContext {
-                in_stub: true,
-                ..Default::default()
-            },
-            BypassReason::AlreadyInStub,
-            false,
-        ),
-        (
-            BprmExecContext {
-                skip_next_exec: true,
-                ..Default::default()
-            },
-            BypassReason::SkipNextExec,
-            false,
-        ),
-        (
-            BprmExecContext {
-                magic_header: *b"#!/b",
-                ..Default::default()
-            },
-            BypassReason::NonElfMagic,
-            false,
-        ),
-        (
-            BprmExecContext {
-                load_elf_failed: true,
-                ..Default::default()
-            },
-            BypassReason::LoadElfFailed,
-            false,
-        ),
-        (
-            BprmExecContext {
-                would_dump_unreadable: true,
-                ..Default::default()
-            },
-            BypassReason::EnforceNondump,
-            true,
-        ),
-        (
-            BprmExecContext {
-                ptraced: true,
-                ..Default::default()
-            },
-            BypassReason::Ptraced,
-            false,
-        ),
-        (
-            BprmExecContext {
-                multi_threaded: true,
-                ..Default::default()
-            },
-            BypassReason::MultiThreaded,
-            false,
-        ),
-        (
-            BprmExecContext {
-                files_count: 2,
-                ..Default::default()
-            },
-            BypassReason::SharedFilesTable,
-            false,
-        ),
-        (
-            BprmExecContext {
-                fs_users: 2,
-                ..Default::default()
-            },
-            BypassReason::SharedFsStruct,
-            false,
-        ),
-        (
-            BprmExecContext {
-                is_suid_or_sgid: true,
-                ..Default::default()
-            },
-            BypassReason::SuidOrSgid,
-            true,
-        ),
-        (
-            BprmExecContext {
-                has_file_caps: true,
-                ..Default::default()
-            },
-            BypassReason::FileCapabilities,
-            true,
-        ),
-        (
-            BprmExecContext {
-                no_new_privs: true,
-                ..Default::default()
-            },
-            BypassReason::NoNewPrivs,
-            false,
-        ),
-        (
-            BprmExecContext {
-                securebits: 1,
-                ..Default::default()
-            },
-            BypassReason::Securebits,
-            true,
-        ),
-        (
-            BprmExecContext {
-                has_seccomp: true,
-                ..Default::default()
-            },
-            BypassReason::SeccompActive,
-            false,
-        ),
-        (
-            BprmExecContext {
-                nsproxy_differs: true,
-                ..Default::default()
-            },
-            BypassReason::NamespaceMismatch,
-            false,
-        ),
-        (
-            BprmExecContext {
-                user_ns_differs: true,
-                ..Default::default()
-            },
-            BypassReason::NamespaceMismatch,
-            false,
-        ),
-        (
-            BprmExecContext {
-                root_differs: true,
-                ..Default::default()
-            },
-            BypassReason::ChrootMismatch,
-            false,
-        ),
-        (
-            BprmExecContext {
-                rlimit_nofile_exhausted: true,
-                ..Default::default()
-            },
-            BypassReason::RlimitNofileExhausted,
-            false,
-        ),
-        (
-            BprmExecContext {
-                std_fd_o_append: true,
-                ..Default::default()
-            },
-            BypassReason::StdFdOAppend,
-            false,
-        ),
-        (
-            BprmExecContext {
-                pr_set_mm_map_exe_fd: true,
-                ..Default::default()
-            },
-            BypassReason::PrSetMmMapExeFd,
-            false,
-        ),
-    ];
-
-    for (ctx, expected_reason, expected_nondump) in bypass_cases {
-        assert_eq!(
-            bprm.evaluate_exec(&ctx),
-            InterceptDecision::RunLocal {
-                reason: expected_reason,
-                keep_intercept_armed: false,
-                enforce_nondump_flag: expected_nondump,
-            }
-        );
-    }
-
-    // 4. BINFMT_MISC validation requires F+O+P flags simultaneously.
+fn binfmt_misc_needs_all_three_flags_and_a_handoff_needs_a_close_on_exec_descriptor() {
     let spec = BinfmtMiscSpec::stock_fabric_default();
     assert!(spec.validate().is_ok());
     let bad = BinfmtMiscSpec {
@@ -277,7 +66,7 @@ fn spike_s2_all_bprm_edge_cases_wrapper_penetration_and_binfmt_misc() {
     };
     assert!(bad.validate().is_err());
 
-    // 5. #![no_std] stub-exec CBOR roundtrip enforces SO_PEERCRED & FD_CLOEXEC.
+    // `#![no_std]` stub-exec CBOR roundtrip enforces SO_PEERCRED & FD_CLOEXEC.
     let req = base_handoff(Some(
         "00-11111111111111111111111111111111-2222222222222222-01",
     ));

@@ -1,7 +1,6 @@
 //! Kernel-implicit depth-1 `fs/exec.c` `bprm` hook & `BINFMT_MISC` (`F`/`O`/`P`) fallback model.
 //!
-//! Covers every security, namespace, FD, signal, capability, and wrapper-shell penetration invariant
-//! verified in Spike `S2`.
+//! [`BprmInterceptor`] is the reference for the kernel patch in `kernel/`, and the agent applies it again to what `/proc` shows of a stub.
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -9,12 +8,12 @@ use thiserror::Error;
 /// Exact 4-byte ELF magic header `\x7fELF`.
 pub const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 
-/// Reason `bprm` declines stub redirection and runs locally (or penetrates wrapper shell).
+/// Why an exec runs locally.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Error)]
 pub enum BypassReason {
     #[error("not armed in task struct (INTERCEPT_ARMED == 0)")]
     NotArmed,
-    #[error("already executing inside stub (FABRIC_IN_STUB=1)")]
+    #[error("already executing inside the stub (in_stub_flag == 1)")]
     AlreadyInStub,
     #[error("explicitly skipped via SKIP_NEXT_EXEC")]
     SkipNextExec,
@@ -84,7 +83,7 @@ impl InterceptFlags {
     }
 }
 
-/// Complete `fs/exec.c` `linux_binprm` + task inspection snapshot for depth-1 interception.
+/// What the hook sees of one exec. The binary is the one left after `binfmt_script`, so for a script it is the interpreter. The task state is the one before the exec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BprmExecContext {
     pub binary_name: String,
@@ -158,7 +157,53 @@ impl Default for BprmExecContext {
     }
 }
 
-/// Decision emitted by the depth-1 `bprm` hook at `begin_new_exec` / `do_execveat_common`.
+impl BprmExecContext {
+    /// The privilege, namespace or ptrace gate that this exec fails. Such an exec disarms even a registered wrapper.
+    fn failed_gate(&self) -> Option<BypassReason> {
+        [
+            (self.ptraced, BypassReason::Ptraced),
+            (self.is_suid_or_sgid, BypassReason::SuidOrSgid),
+            (self.has_file_caps, BypassReason::FileCapabilities),
+            (self.secureexec, BypassReason::SecureExec),
+            (self.no_new_privs, BypassReason::NoNewPrivs),
+            (self.securebits != 0, BypassReason::Securebits),
+            (self.has_seccomp, BypassReason::SeccompActive),
+            (
+                self.nsproxy_differs || self.user_ns_differs,
+                BypassReason::NamespaceMismatch,
+            ),
+            (self.root_differs, BypassReason::ChrootMismatch),
+        ]
+        .into_iter()
+        .find_map(|(failed, reason)| failed.then_some(reason))
+    }
+
+    /// What makes the redirect itself unsafe or impossible.
+    fn redirect_hazard(&self) -> Option<BypassReason> {
+        [
+            (self.load_elf_failed, BypassReason::LoadElfFailed),
+            (self.would_dump_unreadable, BypassReason::EnforceNondump),
+            (self.executable_unlinked, BypassReason::UnlinkedExecutable),
+            (self.multi_threaded, BypassReason::MultiThreaded),
+            (self.files_count > 1, BypassReason::SharedFilesTable),
+            (self.fs_users > 1, BypassReason::SharedFsStruct),
+            (
+                self.mm_users > 1 && !self.vfork_done,
+                BypassReason::SharedMm,
+            ),
+            (
+                self.rlimit_nofile_exhausted,
+                BypassReason::RlimitNofileExhausted,
+            ),
+            (self.std_fd_o_append, BypassReason::StdFdOAppend),
+            (self.pr_set_mm_map_exe_fd, BypassReason::PrSetMmMapExeFd),
+        ]
+        .into_iter()
+        .find_map(|(unsafe_to_redirect, reason)| unsafe_to_redirect.then_some(reason))
+    }
+}
+
+/// What the hook does with one exec.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InterceptDecision {
     RedirectToStub {
@@ -262,97 +307,40 @@ impl BprmInterceptor {
         self.registered_wrappers.iter().any(|w| w == base)
     }
 
-    /// Evaluate whether `do_execveat_common` / `begin_new_exec` redirects to `/run/fabric/stub-exec`.
+    /// Decide what the hook does with the exec that `ctx` describes.
     pub fn evaluate_exec(&self, ctx: &BprmExecContext) -> InterceptDecision {
-        if ctx.in_stub {
-            return InterceptDecision::RunLocal {
-                reason: BypassReason::AlreadyInStub,
-                keep_intercept_armed: false,
-                enforce_nondump_flag: false,
-            };
-        }
-        if !ctx.intercept_armed {
-            return InterceptDecision::RunLocal {
-                reason: BypassReason::NotArmed,
-                keep_intercept_armed: false,
-                enforce_nondump_flag: false,
-            };
-        }
-        if ctx.skip_next_exec {
-            return InterceptDecision::RunLocal {
-                reason: BypassReason::SkipNextExec,
-                keep_intercept_armed: false,
-                enforce_nondump_flag: false,
-            };
-        }
-
-        // Wrapper shells run locally so interactive sessions (bash/tmux) keep depth-1 armed!
+        let is_elf = ctx.magic_header == ELF_MAGIC;
+        let gate = ctx.failed_gate();
         let is_wrapper = self.is_registered_wrapper(&ctx.binary_name);
-        if is_wrapper {
+        let bypass = if ctx.in_stub {
+            Some(BypassReason::AlreadyInStub)
+        } else if !ctx.intercept_armed {
+            Some(BypassReason::NotArmed)
+        } else if ctx.skip_next_exec {
+            Some(BypassReason::SkipNextExec)
+        } else if !is_elf {
+            Some(BypassReason::NonElfMagic)
+        } else if gate.is_some() {
+            gate
+        } else if is_wrapper {
+            Some(BypassReason::WrapperShellPenetration)
+        } else {
+            ctx.redirect_hazard()
+        };
+        if let Some(reason) = bypass {
             return InterceptDecision::RunLocal {
-                reason: BypassReason::WrapperShellPenetration,
-                keep_intercept_armed: true,
+                reason,
+                // Holds for an exec out of the stub as well: the stub arms the task again before it runs a registered wrapper locally.
+                keep_intercept_armed: ctx.intercept_armed
+                    && !ctx.skip_next_exec
+                    && is_elf
+                    && gate.is_none()
+                    && is_wrapper,
                 enforce_nondump_flag: ctx.would_dump_unreadable,
             };
         }
 
-        let bypass = if ctx.magic_header != ELF_MAGIC {
-            Some((BypassReason::NonElfMagic, false))
-        } else if ctx.load_elf_failed {
-            Some((BypassReason::LoadElfFailed, false))
-        } else if ctx.would_dump_unreadable {
-            Some((BypassReason::EnforceNondump, true))
-        } else if ctx.executable_unlinked {
-            Some((BypassReason::UnlinkedExecutable, false))
-        } else if ctx.ptraced {
-            Some((BypassReason::Ptraced, false))
-        } else if ctx.multi_threaded {
-            Some((BypassReason::MultiThreaded, false))
-        } else if ctx.files_count > 1 {
-            Some((BypassReason::SharedFilesTable, false))
-        } else if ctx.fs_users > 1 {
-            Some((BypassReason::SharedFsStruct, false))
-        } else if ctx.mm_users > 1 && !ctx.vfork_done {
-            Some((BypassReason::SharedMm, false))
-        } else if ctx.is_suid_or_sgid {
-            Some((BypassReason::SuidOrSgid, true))
-        } else if ctx.has_file_caps {
-            Some((BypassReason::FileCapabilities, true))
-        } else if ctx.secureexec {
-            Some((BypassReason::SecureExec, true))
-        } else if ctx.no_new_privs {
-            Some((BypassReason::NoNewPrivs, false))
-        } else if ctx.securebits != 0 {
-            Some((BypassReason::Securebits, true))
-        } else if ctx.has_seccomp {
-            Some((BypassReason::SeccompActive, false))
-        } else if ctx.nsproxy_differs || ctx.user_ns_differs {
-            Some((BypassReason::NamespaceMismatch, false))
-        } else if ctx.root_differs {
-            Some((BypassReason::ChrootMismatch, false))
-        } else if ctx.rlimit_nofile_exhausted {
-            Some((BypassReason::RlimitNofileExhausted, false))
-        } else if ctx.std_fd_o_append {
-            Some((BypassReason::StdFdOAppend, false))
-        } else if ctx.pr_set_mm_map_exe_fd {
-            Some((BypassReason::PrSetMmMapExeFd, false))
-        } else {
-            None
-        };
-
-        if let Some((reason, nondump)) = bypass {
-            return InterceptDecision::RunLocal {
-                reason,
-                keep_intercept_armed: false,
-                enforce_nondump_flag: nondump,
-            };
-        }
-
-        // Redirect cleanly at begin_new_exec:
-        // - FABRIC_IN_STUB=1 & INTERCEPT_ARMED=0
-        // - comm_from_dentry=0 so ps/tmux preserve original target argv0/comm
-        // - swap bprm->executable / bprm->file restoring deny_write_access / allow_write_access
-        // - mark execfd with FD_CLOEXEC
+        // The kernel records the redirect in the `in_stub` flag of the task. It never puts `FABRIC_IN_STUB` into the environment of the stub: the stub reads that variable as an order to skip the handoff and run the binary locally.
         InterceptDecision::RedirectToStub {
             execfd_cloexec: true,
             set_in_stub: true,
