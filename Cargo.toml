@@ -32,9 +32,10 @@ rustix = { version = "1", features = ["fs", "process"] }
 # The GPU dispatch policy, with the revision of the schema that it is built on. Its decisions cross as bytes, as between two hosts.
 devlease = { git = "https://github.com/ExaDev/devlease.git", rev = "79492eb97a6af8353861a62f9b37835fb54a62de" }
 devlease-schema = { git = "https://github.com/ExaDev/fabric.git", rev = "e4e5fed798f39067b3932e4fd40f9ec4c35182a1", package = "fabric-schema" }
+futures-util = { version = "0.3", default-features = false, features = ["async-await"] }
 serde_json = "1"
 tempfile = "3"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["fs", "param", "process", "thread"] }

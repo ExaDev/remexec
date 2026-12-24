@@ -22,6 +22,7 @@ pub mod placement;
 pub mod pool;
 #[cfg(target_os = "linux")]
 pub mod procfs;
+pub mod warm;
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
