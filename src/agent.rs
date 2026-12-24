@@ -31,6 +31,8 @@ pub struct StubAgentConfig {
     pub session_id: [u8; 16],
     /// A process that has the root directory and the namespaces of the session, and that outlives the agent. An exec in another root or namespace runs locally.
     pub session_pid: u32,
+    /// Refuse a stub that the exec hook of the guest kernel did not start. Only that hook proves which binary the caller asked for, but a guest without the patch, or a rule for foreign binaries, starts the stub through `BINFMT_MISC`.
+    pub require_in_stub: bool,
 }
 
 /// Serves stub handoffs over a unix socket, dispatching through a [`RemexecDispatcher`].
@@ -160,6 +162,16 @@ impl<R: RemoteRunner + 'static> StubAgent<R> {
         }
         if let Err(e) = verify_peer(cred, &req) {
             return reject(e);
+        }
+        #[cfg(target_os = "linux")]
+        if self.config.require_in_stub {
+            match fabric_stub_exec::intercept::flags(Some(req.peer_cred.pid)) {
+                Ok(Some(flags)) if flags.in_stub => {}
+                Ok(_) => return reject("the exec hook did not start this stub"),
+                Err(e) => {
+                    return reject(format!("exec flags of pid {}: {e}", req.peer_cred.pid));
+                }
+            }
         }
         let ctx = match self.exec_context(&req) {
             Ok(ctx) => ctx,
