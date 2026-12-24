@@ -1,0 +1,781 @@
+Subject: [PATCH] exec: let a stub stand in for the program of an exec
+
+A build farm or a cluster runs a command elsewhere without the command, or the
+shell that started it, taking part. A preloaded library misses static programs,
+seccomp cannot replace the program, and a binfmt_misc handler for every ELF
+file also catches the handler's own exec of the program.
+
+Let a privileged process set a stub and arm a session of tasks. The exec of an
+ELF binary by an armed task then starts the stub, which gets the binary as an
+open file next to the arguments, the environment and the credentials of the
+caller. The stub can run the command elsewhere, or exec the binary in place, and
+the binary then cannot tell the difference.
+
+Shells and other registered wrappers stay armed and run in place, so the
+commands that they start are redirected. An exec that involves a tracer, a
+change of privilege, state shared with another task, or another root directory
+or namespace than that of the session is left alone.
+---
+ fs/Kconfig.binfmt              |  11 ++
+ fs/Makefile                    |   1 +
+ fs/exec.c                      |  25 ++-
+ fs/exec_intercept.c            | 391 +++++++++++++++++++++++++++++++++++++++
+ include/linux/binfmts.h        |   6 +
+ include/linux/exec_intercept.h |  77 ++++++++
+ include/linux/sched.h          |  20 ++
+ include/uapi/linux/prctl.h     |  16 ++
+ kernel/fork.c                  |   3 +
+ kernel/ptrace.c                |   3 +
+ kernel/sys.c                   |   4 +
+ 11 files changed, 555 insertions(+), 2 deletions(-)
+
+diff --git a/fs/Kconfig.binfmt b/fs/Kconfig.binfmt
+index 1949e25..a7f3a86 100644
+--- a/fs/Kconfig.binfmt
++++ b/fs/Kconfig.binfmt
+@@ -168,6 +168,17 @@ config BINFMT_MISC
+ 	  you have use for it; the module is called binfmt_misc. If you
+ 	  don't know what to answer at this point, say Y.
+ 
++config EXEC_INTERCEPT
++	bool "Redirect the exec of a program to a stub"
++	depends on BINFMT_ELF && MMU
++	help
++	  This adds prctl(PR_EXEC_INTERCEPT). A privileged process can set a
++	  stub, and arm a session of tasks. The exec of an ELF binary by such
++	  a task then starts the stub, which gets the binary as an open file
++	  and can run it elsewhere or exec it in place.
++
++	  If unsure, say N.
++
+ config COREDUMP
+ 	bool "Enable core dump support" if EXPERT
+ 	default y
+diff --git a/fs/Makefile b/fs/Makefile
+index e3523ab..1c20087 100644
+--- a/fs/Makefile
++++ b/fs/Makefile
+@@ -33,6 +33,7 @@ obj-$(CONFIG_FS_DAX)		+= dax.o
+ obj-$(CONFIG_FS_ENCRYPTION)	+= crypto/
+ obj-$(CONFIG_FS_VERITY)		+= verity/
+ obj-$(CONFIG_FILE_LOCKING)      += locks.o
++obj-$(CONFIG_EXEC_INTERCEPT)	+= exec_intercept.o
+ obj-$(CONFIG_BINFMT_MISC)	+= binfmt_misc.o
+ obj-$(CONFIG_BINFMT_SCRIPT)	+= binfmt_script.o
+ obj-$(CONFIG_BINFMT_ELF)	+= binfmt_elf.o
+diff --git a/fs/exec.c b/fs/exec.c
+index 4298e7e..1634653 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -45,6 +45,7 @@
+ #include <linux/key.h>
+ #include <linux/personality.h>
+ #include <linux/binfmts.h>
++#include <linux/exec_intercept.h>
+ #include <linux/utsname.h>
+ #include <linux/pid_namespace.h>
+ #include <linux/module.h>
+@@ -1238,8 +1239,11 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 		 * Note, we're deliberately sloppy here. We don't need to care about
+ 		 * detecting a concurrent rename and just want a terminated name.
+ 		 */
++		struct file *named = exec_intercept_redirected(bprm) ?
++				     bprm->executable : bprm->file;
++
+ 		rcu_read_lock();
+-		__set_task_comm(me, smp_load_acquire(&bprm->file->f_path.dentry->d_name.name),
++		__set_task_comm(me, smp_load_acquire(&named->f_path.dentry->d_name.name),
+ 				true);
+ 		rcu_read_unlock();
+ 	} else {
+@@ -1280,13 +1284,15 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 
+ 	/* Pass the opened binary to the interpreter. */
+ 	if (bprm->have_execfd) {
+-		retval = get_unused_fd_flags(0);
++		retval = get_unused_fd_flags(exec_intercept_redirected(bprm) ?
++					     O_CLOEXEC : 0);
+ 		if (retval < 0)
+ 			goto out_unlock;
+ 		fd_install(retval, bprm->executable);
+ 		bprm->executable = NULL;
+ 		bprm->execfd = retval;
+ 	}
++	exec_intercept_commit(bprm);
+ 	return 0;
+ 
+ out_unlock:
+@@ -1398,6 +1404,7 @@ static void free_bprm(struct linux_binprm *bprm)
+ 	if (bprm->interp != bprm->filename)
+ 		kfree(bprm->interp);
+ 	kfree(bprm->fdpath);
++	exec_intercept_free_bprm(bprm);
+ 	kfree(bprm);
+ }
+ 
+@@ -1661,6 +1668,16 @@ static int search_binary_handler(struct linux_binprm *bprm)
+ 	if (retval)
+ 		return retval;
+ 
++	/* The stub gets the same treatment as the binary that it stands for. */
++	if (exec_intercept_redirect(bprm)) {
++		retval = prepare_binprm(bprm);
++		if (retval < 0)
++			return retval;
++		retval = security_bprm_check(bprm);
++		if (retval)
++			return retval;
++	}
++
+ 	read_lock(&binfmt_lock);
+ 	list_for_each_entry(fmt, &formats, lh) {
+ 		if (!try_module_get(fmt->module))
+@@ -1814,6 +1831,10 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 		goto out_ret;
+ 	}
+ 
++	retval = exec_intercept_restore_name(bprm);
++	if (retval)
++		goto out_free;
++
+ 	retval = count(argv, MAX_ARG_STRINGS);
+ 	if (retval < 0)
+ 		goto out_free;
+diff --git a/fs/exec_intercept.c b/fs/exec_intercept.c
+new file mode 100644
+index 0000000..5213805
+--- /dev/null
++++ b/fs/exec_intercept.c
+@@ -0,0 +1,391 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Redirect the exec of an ELF binary to a stub.
++ *
++ * An armed task that execs an ELF binary gets the stub instead, with the
++ * binary open in AT_EXECFD and the arguments, environment and credentials that
++ * it asked for. The stub then either exits on behalf of the binary or execs it
++ * with execveat(execfd, "", argv, envp, AT_EMPTY_PATH), and that exec gives the
++ * binary the name that the caller used.
++ *
++ * Three flags of the task drive this:
++ *
++ *   armed      The next exec may be redirected. A new task inherits the flag. A
++ *              redirect clears it, and so does any other exec except that of a
++ *              registered wrapper, such as a shell, which keeps it.
++ *   skip_next  The next exec is not redirected. Every exec clears the flag.
++ *   in_stub    The task runs the stub. Every exec that is not a redirect clears
++ *              the flag.
++ *
++ * An exec that the stub could not reproduce, or that a caller could use to
++ * influence a more privileged program, runs as if nothing was armed.
++ */
++#include <linux/binfmts.h>
++#include <linux/capability.h>
++#include <linux/cred.h>
++#include <linux/elf.h>
++#include <linux/exec_intercept.h>
++#include <linux/fdtable.h>
++#include <linux/file.h>
++#include <linux/fs.h>
++#include <linux/fs_struct.h>
++#include <linux/nsproxy.h>
++#include <linux/prctl.h>
++#include <linux/rwsem.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/task.h>
++#include <linux/seccomp.h>
++#include <linux/user_namespace.h>
++
++#define MAX_WRAPPERS 64
++
++/*
++ * The stub, the wrappers, and the root directory and namespaces of the task
++ * that began the session. A task that left any of them is not redirected.
++ */
++static struct {
++	struct file *stub;
++	struct file *wrappers[MAX_WRAPPERS];
++	unsigned int nr_wrappers;
++	struct path root;
++	struct nsproxy *nsproxy;
++	struct user_namespace *user_ns;
++} session;
++static DECLARE_RWSEM(session_sem);
++
++static bool same_file(const struct file *a, const struct file *b)
++{
++	return file_inode(a) == file_inode(b);
++}
++
++/*
++ * Return the stub if the current task belongs to the session, and report
++ * whether it execs a wrapper. The caller releases the stub.
++ */
++static struct file *get_session_stub(struct linux_binprm *bprm, bool *wrapper)
++{
++	struct file *stub = NULL;
++	struct path root;
++
++	*wrapper = false;
++	get_fs_root(current->fs, &root);
++	down_read(&session_sem);
++	if (session.stub && session.nsproxy == current->nsproxy &&
++	    session.user_ns == current_user_ns() &&
++	    path_equal(&session.root, &root) &&
++	    !same_file(bprm->file, session.stub)) {
++		stub = get_file(session.stub);
++		for (unsigned int i = 0; i < session.nr_wrappers; i++)
++			*wrapper |= same_file(bprm->file, session.wrappers[i]);
++	}
++	up_read(&session_sem);
++	path_put(&root);
++	return stub;
++}
++
++/* Whether a tracer or a change of privilege is involved in this exec. */
++static bool is_traced_or_privileged(struct linux_binprm *bprm)
++{
++	const struct cred *cred = current_cred();
++	umode_t mode = file_inode(bprm->file)->i_mode;
++	struct cpu_vfs_cap_data caps;
++
++	return current->ptrace || bprm->secureexec ||
++	       !uid_eq(cred->euid, cred->uid) ||
++	       !gid_eq(cred->egid, cred->gid) ||
++	       task_no_new_privs(current) || cred->securebits ||
++	       prctl_get_seccomp() > 0 || (mode & S_ISUID) ||
++	       (mode & (S_ISGID | S_IXGRP)) == (S_ISGID | S_IXGRP) ||
++	       get_vfs_caps_from_disk(file_mnt_idmap(bprm->file),
++				      file_dentry(bprm->file),
++				      &caps) != -ENODATA;
++}
++
++/*
++ * Whether another task shares state that the exec leaves behind. The parent of
++ * a vfork child waits for the exec, so the shared mm of the two is no hazard.
++ */
++static bool shares_state(void)
++{
++	return get_nr_threads(current) > 1 ||
++	       atomic_read(&current->files->count) > 1 ||
++	       current->fs->users > 1 ||
++	       (atomic_read(&current->mm->mm_users) > 1 &&
++		!current->vfork_done);
++}
++
++/* Whether the stub cannot get the binary as an open and named file. */
++static bool cannot_pass_binary(struct linux_binprm *bprm)
++{
++	int fd;
++
++	if (bprm->have_execfd || !file_inode(bprm->file)->i_nlink)
++		return true;
++	would_dump(bprm, bprm->file);
++	if (bprm->interp_flags & BINPRM_FLAGS_ENFORCE_NONDUMP)
++		return true;
++	fd = get_unused_fd_flags(0);
++	if (fd < 0)
++		return true;
++	put_unused_fd(fd);
++	return false;
++}
++
++static struct exec_intercept_name *save_name(struct linux_binprm *bprm)
++{
++	size_t size = strlen(bprm->filename) + 1;
++	struct exec_intercept_name *name;
++
++	name = kmalloc(struct_size(name, filename, size), GFP_KERNEL_ACCOUNT);
++	if (name) {
++		name->comm_from_dentry = bprm->comm_from_dentry;
++		memcpy(name->filename, bprm->filename, size);
++	}
++	return name;
++}
++
++static bool redirect(struct linux_binprm *bprm, struct file *session_stub)
++{
++	struct exec_intercept_name *name = save_name(bprm);
++	struct file *stub;
++
++	if (!name)
++		return false;
++	stub = file_clone_open(session_stub);
++	if (IS_ERR(stub))
++		goto free_name;
++	if (exe_file_deny_write_access(stub))
++		goto put_stub;
++
++	/* free_bprm() only puts ->executable, so the write access goes back now. */
++	exe_file_allow_write_access(bprm->file);
++	bprm->executable = bprm->file;
++	bprm->have_execfd = 1;
++	bprm->file = stub;
++	bprm->intercept_name = name;
++	return true;
++
++put_stub:
++	fput(stub);
++free_name:
++	kfree(name);
++	return false;
++}
++
++/*
++ * Decide on the exec of bprm->file, whose header is in bprm->buf. Return true
++ * after bprm->file became the stub. Any failure leaves bprm as it was.
++ */
++bool exec_intercept_redirect(struct linux_binprm *bprm)
++{
++	struct file *stub;
++	bool redirected = false;
++	bool wrapper;
++
++	bprm->intercept_keep_armed = false;
++	if (!task_exec_armed(current) || task_exec_skip_next(current) ||
++	    memcmp(bprm->buf, ELFMAG, SELFMAG))
++		return false;
++
++	stub = get_session_stub(bprm, &wrapper);
++	if (!stub)
++		return false;
++	if (!is_traced_or_privileged(bprm)) {
++		if (wrapper)
++			bprm->intercept_keep_armed = true;
++		else if (!task_exec_in_stub(current) && !shares_state() &&
++			 !cannot_pass_binary(bprm))
++			redirected = redirect(bprm, stub);
++	}
++	fput(stub);
++	return redirected;
++}
++
++/* Set the flags of the current task once its exec cannot fail any more. */
++void exec_intercept_commit(struct linux_binprm *bprm)
++{
++	kfree(current->exec_intercept_name);
++	current->exec_intercept_name = bprm->intercept_name;
++	bprm->intercept_name = NULL;
++
++	task_clear_exec_skip_next(current);
++	if (current->exec_intercept_name)
++		task_set_exec_in_stub(current);
++	else
++		task_clear_exec_in_stub(current);
++	if (!bprm->intercept_keep_armed)
++		task_clear_exec_armed(current);
++}
++
++/*
++ * Give the binary that the stub execs from its descriptor the name that the
++ * caller used, instead of one made up from the descriptor. An interpreter then
++ * gets a path that it can open, although the descriptor is close-on-exec.
++ */
++int exec_intercept_restore_name(struct linux_binprm *bprm)
++{
++	const struct exec_intercept_name *name = current->exec_intercept_name;
++	char *filename;
++
++	if (!name || !bprm->comm_from_dentry)
++		return 0;
++	filename = kstrdup(name->filename, GFP_KERNEL);
++	if (!filename)
++		return -ENOMEM;
++	/* All three point to one string, and free_bprm() frees ->fdpath. */
++	kfree(bprm->fdpath);
++	bprm->fdpath = filename;
++	bprm->filename = filename;
++	bprm->interp = filename;
++	bprm->comm_from_dentry = name->comm_from_dentry;
++	bprm->interp_flags &= ~BINPRM_FLAGS_PATH_INACCESSIBLE;
++	return 0;
++}
++
++/* Take a reference to the executable regular file open in a descriptor. */
++static struct file *get_program(int fd)
++{
++	struct file *file = fget(fd);
++	int err = 0;
++
++	if (!file)
++		return ERR_PTR(-EBADF);
++	if (!S_ISREG(file_inode(file)->i_mode) || !(file->f_mode & FMODE_READ))
++		err = -EINVAL;
++	else if (path_noexec(&file->f_path))
++		err = -EACCES;
++	else
++		err = file_permission(file, MAY_EXEC);
++	if (err) {
++		fput(file);
++		return ERR_PTR(err);
++	}
++	return file;
++}
++
++static int set_stub(int fd)
++{
++	struct file *stub = get_program(fd);
++
++	if (IS_ERR(stub))
++		return PTR_ERR(stub);
++	down_write(&session_sem);
++	swap(session.stub, stub);
++	up_write(&session_sem);
++	if (stub)
++		fput(stub);
++	return 0;
++}
++
++static int add_wrapper(int fd)
++{
++	struct file *wrapper = get_program(fd);
++	int err = -ENOSPC;
++
++	if (IS_ERR(wrapper))
++		return PTR_ERR(wrapper);
++	down_write(&session_sem);
++	if (session.nr_wrappers < MAX_WRAPPERS) {
++		session.wrappers[session.nr_wrappers++] = wrapper;
++		err = 0;
++	}
++	up_write(&session_sem);
++	if (err)
++		fput(wrapper);
++	return err;
++}
++
++/* Arm a task and make its root directory and namespaces those of the session. */
++static int begin_session(struct task_struct *tsk)
++{
++	struct user_namespace *user_ns;
++	struct nsproxy *nsproxy = NULL;
++	const struct cred *cred;
++	struct path root;
++
++	task_lock(tsk);
++	if (tsk->fs && tsk->nsproxy) {
++		get_fs_root(tsk->fs, &root);
++		nsproxy = tsk->nsproxy;
++		get_nsproxy(nsproxy);
++	}
++	task_unlock(tsk);
++	if (!nsproxy)
++		return -ESRCH;
++	cred = get_task_cred(tsk);
++	user_ns = get_user_ns(cred->user_ns);
++	put_cred(cred);
++
++	down_write(&session_sem);
++	swap(session.root, root);
++	swap(session.nsproxy, nsproxy);
++	swap(session.user_ns, user_ns);
++	up_write(&session_sem);
++	path_put(&root);
++	if (nsproxy)
++		put_nsproxy(nsproxy);
++	put_user_ns(user_ns);
++	task_set_exec_armed(tsk);
++	return 0;
++}
++
++static int get_flags(struct task_struct *tsk)
++{
++	return (task_exec_armed(tsk) ? PR_EXEC_INTERCEPT_ARMED : 0) |
++	       (task_exec_skip_next(tsk) ? PR_EXEC_INTERCEPT_SKIPPING : 0) |
++	       (task_exec_in_stub(tsk) ? PR_EXEC_INTERCEPT_IN_STUB : 0);
++}
++
++static int with_task(pid_t pid, int (*func)(struct task_struct *tsk))
++{
++	struct task_struct *tsk = find_get_task_by_vpid(pid);
++	int ret;
++
++	if (!tsk)
++		return -ESRCH;
++	ret = func(tsk);
++	put_task_struct(tsk);
++	return ret;
++}
++
++int exec_intercept_prctl(unsigned long op, unsigned long arg,
++			 unsigned long arg4, unsigned long arg5)
++{
++	if (arg4 || arg5)
++		return -EINVAL;
++
++	switch (op) {
++	case PR_EXEC_INTERCEPT_ARM:
++	case PR_EXEC_INTERCEPT_SKIP_NEXT:
++		if (arg)
++			return -EINVAL;
++		if (op == PR_EXEC_INTERCEPT_ARM)
++			task_set_exec_armed(current);
++		else
++			task_set_exec_skip_next(current);
++		return 0;
++	case PR_EXEC_INTERCEPT_GET:
++		if (!arg)
++			return get_flags(current);
++		break;
++	case PR_EXEC_INTERCEPT_SET_STUB:
++	case PR_EXEC_INTERCEPT_ADD_WRAPPER:
++	case PR_EXEC_INTERCEPT_BEGIN_SESSION:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++	switch (op) {
++	case PR_EXEC_INTERCEPT_GET:
++		return with_task(arg, get_flags);
++	case PR_EXEC_INTERCEPT_SET_STUB:
++		return set_stub(arg);
++	case PR_EXEC_INTERCEPT_ADD_WRAPPER:
++		return add_wrapper(arg);
++	default:
++		return with_task(arg, begin_session);
++	}
++}
+diff --git a/include/linux/binfmts.h b/include/linux/binfmts.h
+index 65abd5a..e03a7da 100644
+--- a/include/linux/binfmts.h
++++ b/include/linux/binfmts.h
+@@ -9,6 +9,7 @@
+ 
+ struct filename;
+ struct coredump_params;
++struct exec_intercept_name;
+ 
+ #define CORENAME_MAX_SIZE 128
+ 
+@@ -68,6 +69,11 @@ struct linux_binprm {
+ 
+ 	struct rlimit rlim_stack; /* Saved RLIMIT_STACK used during exec. */
+ 
++#ifdef CONFIG_EXEC_INTERCEPT
++	struct exec_intercept_name *intercept_name; /* Set by a redirect */
++	bool intercept_keep_armed;	/* The binary is a registered wrapper */
++#endif
++
+ 	char buf[BINPRM_BUF_SIZE];
+ } __randomize_layout;
+ 
+diff --git a/include/linux/exec_intercept.h b/include/linux/exec_intercept.h
+new file mode 100644
+index 0000000..26fbe9e
+--- /dev/null
++++ b/include/linux/exec_intercept.h
+@@ -0,0 +1,77 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_EXEC_INTERCEPT_H
++#define _LINUX_EXEC_INTERCEPT_H
++
++#include <linux/binfmts.h>
++#include <linux/sched.h>
++#include <linux/slab.h>
++
++#ifdef CONFIG_EXEC_INTERCEPT
++
++/* How the caller of a redirected exec named the binary. */
++struct exec_intercept_name {
++	bool comm_from_dentry;
++	char filename[];
++};
++
++int exec_intercept_restore_name(struct linux_binprm *bprm);
++bool exec_intercept_redirect(struct linux_binprm *bprm);
++void exec_intercept_commit(struct linux_binprm *bprm);
++int exec_intercept_prctl(unsigned long op, unsigned long arg,
++			 unsigned long arg4, unsigned long arg5);
++
++static inline bool exec_intercept_redirected(const struct linux_binprm *bprm)
++{
++	return bprm->intercept_name;
++}
++
++static inline void exec_intercept_free_bprm(struct linux_binprm *bprm)
++{
++	kfree(bprm->intercept_name);
++}
++
++/* A new task inherits only the armed flag. */
++static inline void exec_intercept_fork(struct task_struct *tsk)
++{
++	tsk->exec_intercept_name = NULL;
++	task_clear_exec_skip_next(tsk);
++	task_clear_exec_in_stub(tsk);
++}
++
++static inline void exec_intercept_free_task(struct task_struct *tsk)
++{
++	kfree(tsk->exec_intercept_name);
++}
++
++#else
++
++static inline int exec_intercept_restore_name(struct linux_binprm *bprm)
++{
++	return 0;
++}
++
++static inline bool exec_intercept_redirect(struct linux_binprm *bprm)
++{
++	return false;
++}
++
++static inline void exec_intercept_commit(struct linux_binprm *bprm) { }
++
++static inline int exec_intercept_prctl(unsigned long op, unsigned long arg,
++				       unsigned long arg4, unsigned long arg5)
++{
++	return -EINVAL;
++}
++
++static inline bool exec_intercept_redirected(const struct linux_binprm *bprm)
++{
++	return false;
++}
++
++static inline void exec_intercept_free_bprm(struct linux_binprm *bprm) { }
++static inline void exec_intercept_fork(struct task_struct *tsk) { }
++static inline void exec_intercept_free_task(struct task_struct *tsk) { }
++
++#endif /* CONFIG_EXEC_INTERCEPT */
++
++#endif /* _LINUX_EXEC_INTERCEPT_H */
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index b469878..f92bd20 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -1055,6 +1055,11 @@ struct task_struct {
+ #endif
+ 	unsigned long			atomic_flags; /* Flags requiring atomic access. */
+ 
++#ifdef CONFIG_EXEC_INTERCEPT
++	/* Set while the task runs the stub. */
++	struct exec_intercept_name	*exec_intercept_name;
++#endif
++
+ 	struct restart_block		restart_block;
+ 
+ 	pid_t				pid;
+@@ -1807,6 +1812,9 @@ static __always_inline bool is_percpu_thread(void)
+ #define PFA_SPEC_IB_DISABLE		5	/* Indirect branch speculation restricted */
+ #define PFA_SPEC_IB_FORCE_DISABLE	6	/* Indirect branch speculation permanently restricted */
+ #define PFA_SPEC_SSB_NOEXEC		7	/* Speculative Store Bypass clear on execve() */
++#define PFA_EXEC_ARMED			8	/* Next exec may be redirected to the stub */
++#define PFA_EXEC_SKIP_NEXT		9	/* Next exec is not redirected */
++#define PFA_EXEC_IN_STUB		10	/* Runs the stub */
+ 
+ #define TASK_PFA_TEST(name, func)					\
+ 	static inline bool task_##func(struct task_struct *p)		\
+@@ -1849,6 +1857,18 @@ TASK_PFA_CLEAR(SPEC_IB_DISABLE, spec_ib_disable)
+ TASK_PFA_TEST(SPEC_IB_FORCE_DISABLE, spec_ib_force_disable)
+ TASK_PFA_SET(SPEC_IB_FORCE_DISABLE, spec_ib_force_disable)
+ 
++TASK_PFA_TEST(EXEC_ARMED, exec_armed)
++TASK_PFA_SET(EXEC_ARMED, exec_armed)
++TASK_PFA_CLEAR(EXEC_ARMED, exec_armed)
++
++TASK_PFA_TEST(EXEC_SKIP_NEXT, exec_skip_next)
++TASK_PFA_SET(EXEC_SKIP_NEXT, exec_skip_next)
++TASK_PFA_CLEAR(EXEC_SKIP_NEXT, exec_skip_next)
++
++TASK_PFA_TEST(EXEC_IN_STUB, exec_in_stub)
++TASK_PFA_SET(EXEC_IN_STUB, exec_in_stub)
++TASK_PFA_CLEAR(EXEC_IN_STUB, exec_in_stub)
++
+ static inline void
+ current_restore_flags(unsigned long orig_flags, unsigned long flags)
+ {
+diff --git a/include/uapi/linux/prctl.h b/include/uapi/linux/prctl.h
+index 51c4e8c..2c8ec19 100644
+--- a/include/uapi/linux/prctl.h
++++ b/include/uapi/linux/prctl.h
+@@ -386,4 +386,20 @@ struct prctl_mm_map {
+ # define PR_FUTEX_HASH_SET_SLOTS	1
+ # define PR_FUTEX_HASH_GET_SLOTS	2
+ 
++/* Redirect the exec of a program to a stub, see fs/exec_intercept.c */
++#define PR_EXEC_INTERCEPT		0x45584543
++/* Return the flags of the task arg3, or of the caller for 0 */
++# define PR_EXEC_INTERCEPT_GET		0
++#  define PR_EXEC_INTERCEPT_ARMED	(1 << 0)
++#  define PR_EXEC_INTERCEPT_SKIPPING	(1 << 1)
++#  define PR_EXEC_INTERCEPT_IN_STUB	(1 << 2)
++/* Set the flags of the caller */
++# define PR_EXEC_INTERCEPT_ARM		1
++# define PR_EXEC_INTERCEPT_SKIP_NEXT	2
++/* Set the stub, or add a wrapper, from the descriptor arg3 */
++# define PR_EXEC_INTERCEPT_SET_STUB	3
++# define PR_EXEC_INTERCEPT_ADD_WRAPPER	4
++/* Arm the task arg3 and take its root directory and namespaces as baseline */
++# define PR_EXEC_INTERCEPT_BEGIN_SESSION	5
++
+ #endif /* _LINUX_PRCTL_H */
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 3da0f08..a9c947e 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -39,6 +39,7 @@
+ #include <linux/key.h>
+ #include <linux/kmsan.h>
+ #include <linux/binfmts.h>
++#include <linux/exec_intercept.h>
+ #include <linux/mman.h>
+ #include <linux/mmu_notifier.h>
+ #include <linux/fs.h>
+@@ -509,6 +510,7 @@ void free_task(struct task_struct *tsk)
+ 	if (tsk->flags & PF_KTHREAD)
+ 		free_kthread_struct(tsk);
+ 	bpf_task_storage_free(tsk);
++	exec_intercept_free_task(tsk);
+ 	free_task_struct(tsk);
+ }
+ EXPORT_SYMBOL(free_task);
+@@ -877,6 +879,7 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+ 	err = arch_dup_task_struct(tsk, orig);
+ 	if (err)
+ 		goto free_tsk;
++	exec_intercept_fork(tsk);
+ 
+ 	err = alloc_thread_stack_node(tsk, node);
+ 	if (err)
+diff --git a/kernel/ptrace.c b/kernel/ptrace.c
+index 75a84ef..a3d822a 100644
+--- a/kernel/ptrace.c
++++ b/kernel/ptrace.c
+@@ -297,6 +297,9 @@ static int __ptrace_may_access(struct task_struct *task, unsigned int mode)
+ 	/* Don't let security modules deny introspection */
+ 	if (same_thread_group(task, current))
+ 		return 0;
++	/* What the stub reports has to come from the stub itself. */
++	if (task_exec_in_stub(task) && !ptrace_has_cap(&init_user_ns, mode))
++		return -EPERM;
+ 	rcu_read_lock();
+ 	if (mode & PTRACE_MODE_FSCREDS) {
+ 		caller_uid = cred->fsuid;
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 8b58eec..6de09e9 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -12,6 +12,7 @@
+ #include <linux/mman.h>
+ #include <linux/reboot.h>
+ #include <linux/prctl.h>
++#include <linux/exec_intercept.h>
+ #include <linux/highuid.h>
+ #include <linux/fs.h>
+ #include <linux/kmod.h>
+@@ -2868,6 +2869,9 @@ SYSCALL_DEFINE5(prctl, int, option, unsigned long, arg2, unsigned long, arg3,
+ 	case PR_FUTEX_HASH:
+ 		error = futex_hash_prctl(arg2, arg3, arg4);
+ 		break;
++	case PR_EXEC_INTERCEPT:
++		error = exec_intercept_prctl(arg2, arg3, arg4, arg5);
++		break;
+ 	default:
+ 		trace_task_prctl_unknown(option, arg2, arg3, arg4, arg5);
+ 		error = -EINVAL;

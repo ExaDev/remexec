@@ -2,6 +2,7 @@
 //!
 //! [`BprmInterceptor`] is the reference for the kernel patch in `kernel/`, and the agent applies it again to what `/proc` shows of a stub.
 
+use fabric_stub_exec::InterceptFlags;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -59,28 +60,6 @@ pub enum BypassReason {
     WrapperShellPenetration,
     #[error("load_elf_binary() failed; control returned locally safely")]
     LoadElfFailed,
-}
-
-/// The three exec flags that the guest kernel keeps for each task.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct InterceptFlags {
-    /// The next exec of this task may be redirected.
-    pub intercept_armed: bool,
-    /// The next exec of this task runs locally, and the flag is cleared by it.
-    pub skip_next_exec: bool,
-    /// The task runs the stub in place of the binary that it asked for.
-    pub in_stub: bool,
-}
-
-impl InterceptFlags {
-    /// Flags of a task that this one creates (`fork()`, `vfork()`, `posix_spawn()`).
-    pub const fn after_copy_process(self) -> Self {
-        Self {
-            intercept_armed: self.intercept_armed,
-            skip_next_exec: false,
-            in_stub: false,
-        }
-    }
 }
 
 /// What the hook sees of one exec. The binary is the one left after `binfmt_script`, so for a script it is the interpreter. The task state is the one before the exec.
