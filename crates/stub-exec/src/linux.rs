@@ -2,18 +2,23 @@
 //! local agent over a unix socket, then either exit with the remote result or `exec` the
 //! original binary through its `execfd`.
 
+use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::net::UnixStream;
-use std::os::unix::process::CommandExt;
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 use fabric_stub_exec::{
-    decode_handoff_reply, encode_handoff, frame, frame_payload_len, DroppedCaps, PeerCred,
-    RlimitStat, StdFdKind, StdFdStat, StubHandoffReply, StubHandoffRequest, FRAME_HEADER_LEN,
+    decode_handoff_reply, encode_handoff, frame, frame_payload_len, intercept, DroppedCaps,
+    PeerCred, RlimitStat, StdFdKind, StdFdStat, StubHandoffReply, StubHandoffRequest,
+    FRAME_HEADER_LEN,
 };
+use nix::fcntl::AtFlags;
+use nix::unistd::{execve, execveat};
 use rustix::fs::{fstat, major, minor, Mode};
+use rustix::io::{fcntl_setfd, FdFlags};
 use rustix::process::{getgid, getgroups, getpid, getrlimit, getuid, umask, Resource};
 use rustix::stdio::{stderr, stdin, stdout};
 use rustix::termios::{isatty, tcgetpgrp, tcgetwinsize};
@@ -24,6 +29,8 @@ use crate::rawfd;
 const DEFAULT_AGENT_SOCKET: &str = "/run/fabric/stub-exec.sock";
 const AT_EXECFD: u64 = 2;
 const AT_PAGESZ: u64 = 6;
+const AT_FLAGS: u64 = 8;
+const AT_FLAGS_PRESERVE_ARGV0: u64 = 1 << 0;
 const O_ACCMODE: u32 = 0o3;
 const O_WRONLY: u32 = 0o1;
 const O_APPEND: u32 = 0o2000;
@@ -34,7 +41,8 @@ const S_IFCHR: u32 = 0o020_000;
 const S_IFREG: u32 = 0o100_000;
 /// Device number of `/dev/null`.
 const DEV_NULL: (u32, u32) = (1, 3);
-const SIGPIPE: u32 = 13;
+/// `SIGPIPE` is signal 13.
+const SIGPIPE_BIT: u64 = 1 << 12;
 const RESOURCES: [Resource; 16] = [
     Resource::Cpu,
     Resource::Fsize,
@@ -59,7 +67,7 @@ struct Target {
     execfd: i32,
     /// Keeps a descriptor opened by the stub itself alive; `None` when the kernel installed it.
     _held: Option<File>,
-    argv: Vec<String>,
+    argv: Vec<OsString>,
 }
 
 pub fn run() -> ExitCode {
@@ -80,39 +88,45 @@ fn run_inner() -> Result<u8, String> {
             Ok(Some(reply)) if reply.accepted_remote => {
                 return Ok(u8::try_from(reply.exit_code.rem_euclid(256)).unwrap_or(1));
             }
+            // The agent refused, or the request cannot carry this command.
             Ok(_) => {}
             Err(e) => eprintln!("fabric-stub-exec: agent unavailable, running locally: {e}"),
         }
     }
-    exec_local(&target)
+    exec_local(target)
 }
 
-/// `--direct <path> [args...]` opens the binary itself; otherwise the kernel's `O` flag has
-/// installed it and announced the descriptor in the auxiliary vector (`argv[0]` is this stub).
+/// The kernel announces the open binary in the auxiliary vector, whether its exec hook or `BINFMT_MISC` started this stub. Without that, `--direct <path> [args...]` names it.
 fn resolve_target() -> Result<Target, String> {
-    let args: Vec<String> = std::env::args_os()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    if args.get(1).map(String::as_str) == Some("--direct") {
-        let path = args.get(2).ok_or("--direct needs a path")?;
-        let file = File::open(path).map_err(|e| format!("open {path}: {e}"))?;
+    let mut argv: Vec<OsString> = std::env::args_os().collect();
+    if let Some(execfd) = auxv_entry(AT_EXECFD)? {
+        let execfd = i32::try_from(execfd).map_err(|_| "AT_EXECFD out of range")?;
+        fcntl_setfd(rawfd::borrow(execfd), FdFlags::CLOEXEC)
+            .map_err(|e| format!("FD_CLOEXEC on execfd {execfd}: {e}"))?;
+        // `BINFMT_MISC` with the `P` flag puts the interpreter and the path of the binary before the arguments, and says so. The exec hook leaves the arguments as they are.
+        let flags = auxv_entry(AT_FLAGS)?.ok_or("no AT_FLAGS")?;
+        if flags & AT_FLAGS_PRESERVE_ARGV0 != 0 {
+            argv.drain(..argv.len().min(2));
+        }
         return Ok(Target {
-            execfd: file.as_raw_fd(),
-            _held: Some(file),
-            argv: args[2..].to_vec(),
+            execfd,
+            _held: None,
+            argv,
         });
     }
-    let execfd = auxv_entry(AT_EXECFD)?
-        .ok_or("no AT_EXECFD: not started through BINFMT_MISC with the O flag, use --direct")?;
-    let execfd = i32::try_from(execfd).map_err(|_| "AT_EXECFD out of range")?;
-    rawfd::set_cloexec(execfd).map_err(|e| format!("FD_CLOEXEC on execfd {execfd}: {e}"))?;
-    // With `BINFMT_MISC` flag `P` (preserve-argv[0]), the kernel invokes the interpreter as
-    // `[interpreter, filename, orig_argv0, orig_argv1, ...]`, so skip both `args[0]` and the
-    // kernel-inserted `filename` at `args[1]`.
+    if argv.get(1).is_none_or(|a| a != "--direct") {
+        return Err(
+            "no AT_EXECFD: neither the exec hook nor BINFMT_MISC with the O flag started this, use --direct"
+                .into(),
+        );
+    }
+    let path = argv.get(2).ok_or("--direct needs a path")?;
+    let file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    argv.drain(..2);
     Ok(Target {
-        execfd,
-        _held: None,
-        argv: args.get(2..).unwrap_or_default().to_vec(),
+        execfd: file.as_raw_fd(),
+        _held: Some(file),
+        argv,
     })
 }
 
@@ -252,13 +266,26 @@ fn baggage_from_env() -> Vec<(String, String)> {
         .unwrap_or_default()
 }
 
-fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
+/// The request for `target`, or `None` if an argument, a variable or the directory is not UTF-8. The wire format has no form for those, so such a command runs locally.
+fn build_request(target: &Target) -> Result<Option<StubHandoffRequest>, String> {
+    let argv = target
+        .argv
+        .iter()
+        .map(|a| a.to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>();
+    let env = target_env()
+        .map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect::<Option<Vec<_>>>();
+    let cwd = std::env::current_dir().map_err(|e| format!("getcwd: {e}"))?;
+    let (Some(argv), Some(env), Ok(cwd)) = (argv, env, cwd.into_os_string().into_string()) else {
+        return Ok(None);
+    };
     let cloexec = fdinfo_flags(target.execfd)? & O_CLOEXEC != 0;
     // `umask(2)` can only be read by setting it, so restore it straight away.
     let mask = umask(Mode::empty());
     umask(mask);
     let page_size = auxv_entry(AT_PAGESZ)?.ok_or("no AT_PAGESZ")?;
-    Ok(StubHandoffRequest {
+    Ok(Some(StubHandoffRequest {
         peer_cred: PeerCred {
             pid: u32::try_from(getpid().as_raw_nonzero().get()).map_err(|e| e.to_string())?,
             uid: getuid().as_raw(),
@@ -266,20 +293,9 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
         },
         execfd: target.execfd,
         fd_cloexec_verified: cloexec,
-        argv: target.argv.clone(),
-        env: std::env::vars_os()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.to_string_lossy().into_owned(),
-                )
-            })
-            .filter(|(k, _)| k != "FABRIC_IN_STUB")
-            .collect(),
-        cwd: std::env::current_dir()
-            .map_err(|e| format!("getcwd: {e}"))?
-            .to_string_lossy()
-            .into_owned(),
+        argv,
+        env,
+        cwd,
         umask: mask.bits(),
         sigprocmask: status_mask("SigBlk")?,
         dropped_caps: dropped_caps()?,
@@ -298,20 +314,29 @@ fn build_request(target: &Target) -> Result<StubHandoffRequest, String> {
         tracestate: std::env::var("TRACESTATE").ok(),
         baggage: baggage_from_env(),
         binary_blake3: hash_execfd(target.execfd)?,
-        ignored_signals: status_mask("SigIgn")? & !(1 << (SIGPIPE - 1)),
+        // The mask of the process shows what the Rust runtime did to `SIGPIPE`.
+        ignored_signals: status_mask("SigIgn")? & !SIGPIPE_BIT
+            | if rawfd::sigpipe_ignored() {
+                SIGPIPE_BIT
+            } else {
+                0
+            },
         rlimits: rlimits(),
         page_size: u32::try_from(page_size).map_err(|e| e.to_string())?,
         securebits: capabilities_secure_bits()
             .map_err(|e| format!("securebits: {e}"))?
             .bits(),
-    })
+    }))
 }
 
 fn handoff(target: &Target) -> Result<Option<StubHandoffReply>, String> {
     let socket =
         std::env::var("FABRIC_STUB_SOCK").unwrap_or_else(|_| DEFAULT_AGENT_SOCKET.to_string());
+    let Some(request) = build_request(target)? else {
+        return Ok(None);
+    };
     let mut stream = UnixStream::connect(&socket).map_err(|e| format!("connect {socket}: {e}"))?;
-    let payload = encode_handoff(&build_request(target)?).map_err(|e| e.to_string())?;
+    let payload = encode_handoff(&request).map_err(|e| e.to_string())?;
     stream
         .write_all(&frame(&payload).map_err(str::to_string)?)
         .map_err(|e| format!("send handoff: {e}"))?;
@@ -328,16 +353,51 @@ fn handoff(target: &Target) -> Result<Option<StubHandoffReply>, String> {
         .map_err(str::to_string)
 }
 
-/// Replace this process with the original binary, in the environment that the caller passed less `FABRIC_IN_STUB`. That variable only tells this stub to skip the handoff. The kernel hook marks a redirected task with a flag and leaves the environment alone.
-fn exec_local(target: &Target) -> Result<u8, String> {
-    let (argv0, rest) = target
+/// Environment of the caller less `FABRIC_IN_STUB`. That variable only tells this stub to skip the handoff. The kernel hook marks a redirected task with a flag and leaves the environment alone.
+fn target_env() -> impl Iterator<Item = (OsString, OsString)> {
+    std::env::vars_os().filter(|(key, _)| key != "FABRIC_IN_STUB")
+}
+
+fn c_string(text: OsString) -> Result<CString, String> {
+    CString::new(text.into_vec()).map_err(|e| e.to_string())
+}
+
+/// Replace this process with the original binary. It gets the arguments, the environment, the blocked signals and the signal dispositions of the caller.
+fn exec_local(target: Target) -> Result<u8, String> {
+    let name = target.argv.first().ok_or("empty argv for the target")?;
+    let name = name.display().to_string();
+    let argv = target
         .argv
-        .split_first()
-        .ok_or("empty argv for the target")?;
-    let error = Command::new(format!("/proc/self/fd/{}", target.execfd))
-        .arg0(argv0)
-        .args(rest)
-        .env_remove("FABRIC_IN_STUB")
-        .exec();
-    Err(format!("exec {argv0}: {error}"))
+        .into_iter()
+        .map(c_string)
+        .collect::<Result<Vec<_>, _>>()?;
+    let env = target_env()
+        .map(|(mut entry, value)| {
+            entry.push("=");
+            entry.push(value);
+            c_string(entry)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let hooked = intercept::flags(None)
+        .map_err(|e| format!("exec flags: {e}"))?
+        .is_some_and(|flags| flags.in_stub);
+    let result = if hooked {
+        // The kernel keeps this flag only if the binary is a registered wrapper.
+        intercept::arm().map_err(|e| format!("arm: {e}"))?;
+        rawfd::restore_sigpipe();
+        // The kernel gives the binary the name that the caller used, so nothing shows the descriptor.
+        execveat(
+            rawfd::borrow(target.execfd),
+            c"",
+            &argv,
+            &env,
+            AtFlags::AT_EMPTY_PATH,
+        )
+    } else {
+        let path = c_string(format!("/proc/self/fd/{}", target.execfd).into())?;
+        rawfd::restore_sigpipe();
+        execve(&path, &argv, &env)
+    };
+    let Err(error) = result;
+    Err(format!("exec {name}: {error}"))
 }
