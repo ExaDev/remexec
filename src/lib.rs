@@ -15,6 +15,7 @@ pub mod bprm;
 pub mod fleet;
 pub mod memoize;
 pub mod pipefs;
+pub mod placement;
 #[cfg(target_os = "linux")]
 pub mod procfs;
 
