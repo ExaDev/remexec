@@ -52,6 +52,8 @@ pub enum BypassReason {
     UnlinkedExecutable,
     #[error("RLIMIT_NOFILE exhausted before dup/execfd allocation")]
     RlimitNofileExhausted,
+    #[error("inherits an open descriptor above standard error")]
+    InheritedDescriptor,
     #[error("std fd opened with O_APPEND")]
     StdFdOAppend,
     #[error("PR_SET_MM_MAP exe_fd mutation detected")]
@@ -96,6 +98,8 @@ pub struct BprmExecContext {
     /// The file has no link left, as with a deleted binary or a memfd, so no other host can open it by name.
     pub executable_unlinked: bool,
     pub rlimit_nofile_exhausted: bool,
+    /// The program gets a descriptor above standard error: one is open without close-on-exec. No other host has the file, pipe or lock behind it, as with the pipe of a `make` jobserver or a process substitution.
+    pub inherits_descriptor: bool,
     pub std_fd_o_append: bool,
     pub pr_set_mm_map_exe_fd: bool,
     pub load_elf_failed: bool,
@@ -128,6 +132,7 @@ impl Default for BprmExecContext {
             would_dump_unreadable: false,
             executable_unlinked: false,
             rlimit_nofile_exhausted: false,
+            inherits_descriptor: false,
             std_fd_o_append: false,
             pr_set_mm_map_exe_fd: false,
             load_elf_failed: false,
@@ -174,6 +179,7 @@ impl BprmExecContext {
                 self.rlimit_nofile_exhausted,
                 BypassReason::RlimitNofileExhausted,
             ),
+            (self.inherits_descriptor, BypassReason::InheritedDescriptor),
             (self.std_fd_o_append, BypassReason::StdFdOAppend),
             (self.pr_set_mm_map_exe_fd, BypassReason::PrSetMmMapExeFd),
         ]

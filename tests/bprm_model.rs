@@ -62,7 +62,7 @@ const GATES: [(Edit, BypassReason); 10] = [
 ];
 
 /// What stops a redirect without being a reason to distrust the program.
-const HAZARDS: [(Edit, BypassReason); 10] = [
+const HAZARDS: [(Edit, BypassReason); 11] = [
     (|c| c.load_elf_failed = true, BypassReason::LoadElfFailed),
     (
         |c| c.would_dump_unreadable = true,
@@ -79,6 +79,10 @@ const HAZARDS: [(Edit, BypassReason); 10] = [
     (
         |c| c.rlimit_nofile_exhausted = true,
         BypassReason::RlimitNofileExhausted,
+    ),
+    (
+        |c| c.inherits_descriptor = true,
+        BypassReason::InheritedDescriptor,
     ),
     (|c| c.std_fd_o_append = true, BypassReason::StdFdOAppend),
     (
