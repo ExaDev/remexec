@@ -328,6 +328,25 @@ fn a_binary_that_raises_privilege_or_that_nobody_can_open_runs_locally() {
 
 #[test]
 #[ignore = "needs root and the patched kernel; run with --ignored"]
+fn a_command_that_inherits_a_descriptor_never_reaches_the_stub() {
+    let programs = programs();
+    let agent = Agent::start(&programs, std::process::id());
+    let script = format!("exit {LOCAL}");
+    // 63 and 64 are on both sides of the first word of the descriptor table.
+    for number in [3, 63, 64, 100] {
+        for (kind, expected, handoffs) in [("inherit", LOCAL, 0), ("close-on-exec", REMOTE, 1)] {
+            let state = format!("{kind}={number}");
+            let before = agent.handled().len();
+            let args = [text(&programs.shell), "-c", &script];
+            let (code, _, stderr) = run_armed(launcher(&programs, Some(&agent), &state, &args));
+            assert_eq!(code, Some(expected), "{state}: {stderr}");
+            assert_eq!(agent.handled().len() - before, handoffs, "{state}");
+        }
+    }
+}
+
+#[test]
+#[ignore = "needs root and the patched kernel; run with --ignored"]
 fn the_agent_gets_the_command_that_the_caller_asked_for() {
     let programs = programs();
     let agent = Agent::start(&programs, std::process::id());

@@ -291,6 +291,20 @@ mod linux {
                     let Err(error) = nix::unistd::fexecve(&file, &argv, &env);
                     panic!("fexecve {}: {error}", file.as_raw_fd());
                 }
+                (kind @ ("inherit" | "close-on-exec"), number) => {
+                    let number: libc::c_int = number.parse().expect("descriptor");
+                    let file = std::fs::File::open("/dev/null").expect("open");
+                    let flags = if kind == "inherit" {
+                        0
+                    } else {
+                        libc::O_CLOEXEC
+                    };
+                    // `dup3` refuses two equal numbers, and the first free one can be `number`.
+                    let spare = libc::fcntl(file.as_raw_fd(), libc::F_DUPFD_CLOEXEC, number + 1);
+                    check(spare, "dupfd");
+                    drop(file);
+                    check(libc::dup3(spare, number, flags), "dup3");
+                }
                 ("blocked-signal", _) => {
                     let mut set = std::mem::zeroed();
                     libc::sigemptyset(&raw mut set);
