@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use common::{agent_config, FixedExitRunner};
+use common::{agent_config, with_standard_descriptors, FixedExitRunner};
 use fabric_stub_exec::{StdFdKind, StubHandoffRequest};
 use remexec::procfs::{inspect_pipeline, pipe_holders, pipe_inode_of, Coverage, PipeEnd};
 use remexec::{
@@ -81,7 +81,7 @@ async fn run_stub(h: &Harness, socket: &Path, direct: &[&str]) -> std::process::
         direct.iter().map(ToString::to_string).collect::<Vec<_>>(),
     );
     tokio::task::spawn_blocking(move || {
-        Command::new(stub)
+        with_standard_descriptors(stub)
             .arg("--direct")
             .args(direct)
             .env("FABRIC_STUB_SOCK", socket)
@@ -143,7 +143,7 @@ async fn gate_m12_stub_reports_the_self_syscall_state_of_its_caller() {
 
     let (stub, socket) = (h.stub.clone(), h.socket.clone());
     let status = tokio::task::spawn_blocking(move || {
-        Command::new("/bin/sh")
+        with_standard_descriptors("/bin/sh")
             .args([
                 "-c",
                 "umask 027; ulimit -Sn 64; trap '' USR1; exec \"$0\" --direct /bin/true",
@@ -214,7 +214,7 @@ async fn a_command_that_inherits_a_descriptor_runs_locally_and_any_other_is_offl
         ("exec 100</dev/null;", 1),
         ("exec 3</dev/null 3<&-;", 7),
     ] {
-        let mut shell = Command::new("bash");
+        let mut shell = with_standard_descriptors("bash");
         shell
             .args([
                 "-c",
@@ -234,10 +234,38 @@ async fn a_command_that_inherits_a_descriptor_runs_locally_and_any_other_is_offl
     }
 }
 
-fn own_context(executable: &std::fs::File) -> BprmExecContext {
-    let pid = std::process::id();
-    BprmExecContext::from_procfs(pid, executable.as_raw_fd(), pid, "/usr/bin/rustc")
-        .expect("procfs context")
+/// A process that has `executable` as its standard input and no descriptor above standard error.
+struct Sleeper(std::process::Child);
+
+impl Sleeper {
+    fn start(executable: std::fs::File) -> Self {
+        let mut child = with_standard_descriptors("bash")
+            .args(["-c", "echo ready; exec sleep 600"])
+            .stdin(Stdio::from(executable))
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        let mut ready = [0; 6];
+        child
+            .stdout
+            .as_mut()
+            .expect("stdout")
+            .read_exact(&mut ready)
+            .expect("ready");
+        Self(child)
+    }
+
+    fn context(&self) -> BprmExecContext {
+        BprmExecContext::from_procfs(self.0.id(), 0, std::process::id(), "/usr/bin/rustc")
+            .expect("procfs context")
+    }
+}
+
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }
 
 #[test]
@@ -245,28 +273,26 @@ fn gate_m12_bprm_context_is_read_from_the_live_process() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("command");
     std::fs::copy("/bin/true", &path).expect("copy");
-    let executable = std::fs::File::open(&path).expect("open");
-    let plain = own_context(&executable);
+    let sleeper = Sleeper::start(std::fs::File::open(&path).expect("open"));
+    let plain = sleeper.context();
     assert_eq!(
         plain,
         BprmExecContext {
             binary_name: "/usr/bin/rustc".into(),
-            // The test harness runs several threads.
-            multi_threaded: true,
             ..BprmExecContext::default()
         }
     );
 
     for (mode, expected) in [(0o4755, true), (0o2755, true), (0o2745, false)] {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
-        let ctx = own_context(&executable);
+        let ctx = sleeper.context();
         assert_eq!(ctx.is_suid_or_sgid, expected, "{mode:o}");
     }
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
 
     std::fs::remove_file(&path).expect("unlink");
     assert_eq!(
-        own_context(&executable),
+        sleeper.context(),
         BprmExecContext {
             executable_unlinked: true,
             ..plain

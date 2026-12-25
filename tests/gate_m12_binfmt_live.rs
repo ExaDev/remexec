@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 
-use common::{agent_config, FixedExitRunner};
+use common::{agent_config, with_standard_descriptors, FixedExitRunner};
 use remexec::{StubAgent, StubAgentConfig};
 use tokio::net::UnixListener;
 
@@ -87,7 +87,7 @@ async fn gate_m12_binfmt_misc_rule_routes_an_elf_exec_through_stub_and_agent() {
         stub = stub.display(),
         marked = marked.display(),
     );
-    let child = Command::new("unshare")
+    let child = with_standard_descriptors("unshare")
         .args([
             "--user",
             "--map-root-user",

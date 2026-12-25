@@ -68,6 +68,19 @@ pub fn std_fds(kinds: [StdFdKind; 3]) -> Vec<StdFdStat> {
         .collect()
 }
 
+/// `program` without the descriptors above standard error that this process inherited. What starts the tests can leave some open, as a CI runner does with pipes of its own.
+#[cfg(target_os = "linux")]
+pub fn with_standard_descriptors(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    let mut command = std::process::Command::new("bash");
+    command
+        .args([
+            "-c",
+            r#"for fd in /proc/$$/fd/*; do fd=${fd##*/}; [ "$fd" -le 2 ] || exec {fd}>&-; done; exec "$0" "$@""#,
+        ])
+        .arg(program);
+    command
+}
+
 #[cfg(unix)]
 pub fn agent_config() -> StubAgentConfig {
     StubAgentConfig {

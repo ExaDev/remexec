@@ -2,10 +2,13 @@
 //! `cargo test --test session_baseline_live -- --ignored`.
 #![cfg(target_os = "linux")]
 
+mod common;
+
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 
+use common::with_standard_descriptors;
 use remexec::{BprmExecContext, BprmInterceptor, BypassReason, InterceptDecision};
 
 /// A shell script that prints pids and then waits until it is killed.
@@ -14,7 +17,7 @@ struct Script(Child);
 impl Script {
     /// Run `script` in a mount namespace of its own, and return the pids on its first line.
     fn start(script: &str, dir: &Path) -> (Self, Vec<u32>) {
-        let mut child = Command::new("unshare")
+        let mut child = with_standard_descriptors("unshare")
             .args([
                 "--mount",
                 "--propagation",
