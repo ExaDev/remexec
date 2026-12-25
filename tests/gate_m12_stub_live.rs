@@ -204,6 +204,36 @@ async fn gate_m12_wrapper_shell_and_unreachable_agent_run_the_original_binary_lo
     assert!(String::from_utf8_lossy(&out.stderr).contains("agent unavailable"));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_command_that_inherits_a_descriptor_runs_locally_and_any_other_is_offloaded() {
+    let h = harness(7);
+    // `false` exits with 1 when it runs here. A shell opens its redirections without close-on-exec, so the command gets them.
+    for (redirections, expected) in [
+        ("", 7),
+        ("exec 3</dev/null;", 1),
+        ("exec 100</dev/null;", 1),
+        ("exec 3</dev/null 3<&-;", 7),
+    ] {
+        let mut shell = Command::new("bash");
+        shell
+            .args([
+                "-c",
+                &format!("{redirections} exec \"$0\" --direct /bin/false"),
+            ])
+            .arg(&h.stub)
+            .env("FABRIC_STUB_SOCK", &h.socket);
+        let out = tokio::task::spawn_blocking(move || shell.output().expect("run stub"))
+            .await
+            .expect("join");
+        assert_eq!(
+            out.status.code(),
+            Some(expected),
+            "{redirections:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 fn own_context(executable: &std::fs::File) -> BprmExecContext {
     let pid = std::process::id();
     BprmExecContext::from_procfs(pid, executable.as_raw_fd(), pid, "/usr/bin/rustc")
