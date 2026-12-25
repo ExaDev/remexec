@@ -13,13 +13,14 @@ the binary then cannot tell the difference.
 
 Shells and other registered wrappers stay armed and run in place, so the
 commands that they start are redirected. An exec that involves a tracer, a
-change of privilege, state shared with another task, or another root directory
-or namespace than that of the session is left alone.
+change of privilege, state shared with another task, an inherited descriptor
+above standard error, or another root directory or namespace than that of the
+session is left alone.
 ---
  fs/Kconfig.binfmt              |  11 ++
  fs/Makefile                    |   1 +
  fs/exec.c                      |  25 ++-
- fs/exec_intercept.c            | 391 +++++++++++++++++++++++++++++++++++++++
+ fs/exec_intercept.c            | 410 +++++++++++++++++++++++++++++++++++++++
  include/linux/binfmts.h        |   6 +
  include/linux/exec_intercept.h |  77 ++++++++
  include/linux/sched.h          |  20 ++
@@ -27,7 +28,7 @@ or namespace than that of the session is left alone.
  kernel/fork.c                  |   3 +
  kernel/ptrace.c                |   3 +
  kernel/sys.c                   |   4 +
- 11 files changed, 555 insertions(+), 2 deletions(-)
+ 11 files changed, 574 insertions(+), 2 deletions(-)
 
 diff --git a/fs/Kconfig.binfmt b/fs/Kconfig.binfmt
 index 1949e25..a7f3a86 100644
@@ -143,10 +144,10 @@ index 4298e7e..1634653 100644
  		goto out_free;
 diff --git a/fs/exec_intercept.c b/fs/exec_intercept.c
 new file mode 100644
-index 0000000..5213805
+index 0000000..030ff06
 --- /dev/null
 +++ b/fs/exec_intercept.c
-@@ -0,0 +1,391 @@
+@@ -0,0 +1,410 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Redirect the exec of an ELF binary to a stub.
@@ -170,6 +171,7 @@ index 0000000..5213805
 + * influence a more privileged program, runs as if nothing was armed.
 + */
 +#include <linux/binfmts.h>
++#include <linux/bitmap.h>
 +#include <linux/capability.h>
 +#include <linux/cred.h>
 +#include <linux/elf.h>
@@ -263,6 +265,24 @@ index 0000000..5213805
 +		!current->vfork_done);
 +}
 +
++/*
++ * Whether the program gets a descriptor above standard error, which does not
++ * exist where the stub runs the command. shares_state() is false by now, so no
++ * other task changes the table.
++ */
++static bool inherits_descriptor(void)
++{
++	struct fdtable *fdt;
++	bool inherits;
++
++	rcu_read_lock();
++	fdt = files_fdtable(current->files);
++	inherits = find_next_andnot_bit(fdt->open_fds, fdt->close_on_exec,
++					fdt->max_fds, 3) < fdt->max_fds;
++	rcu_read_unlock();
++	return inherits;
++}
++
 +/* Whether the stub cannot get the binary as an open and named file. */
 +static bool cannot_pass_binary(struct linux_binprm *bprm)
 +{
@@ -343,7 +363,7 @@ index 0000000..5213805
 +		if (wrapper)
 +			bprm->intercept_keep_armed = true;
 +		else if (!task_exec_in_stub(current) && !shares_state() &&
-+			 !cannot_pass_binary(bprm))
++			 !inherits_descriptor() && !cannot_pass_binary(bprm))
 +			redirected = redirect(bprm, stub);
 +	}
 +	fput(stub);

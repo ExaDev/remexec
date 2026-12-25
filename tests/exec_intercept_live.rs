@@ -176,6 +176,8 @@ fn states(jail: &str) -> Vec<(String, Edit)> {
         ("unshare=user".into(), |c| c.user_ns_differs = true),
         (format!("chroot={jail}"), |c| c.root_differs = true),
         ("nofile".into(), |c| c.rlimit_nofile_exhausted = true),
+        ("inherit=3".into(), |c| c.inherits_descriptor = true),
+        ("close-on-exec=3".into(), |_| {}),
         (format!("uid={UNPRIVILEGED}"), |_| {}),
     ];
     // Every securebit that is defined, apart from SECBIT_KEEP_CAPS, which an exec clears.
